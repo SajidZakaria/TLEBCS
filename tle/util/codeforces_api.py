@@ -259,7 +259,7 @@ def cf_ratelimit(f):
 async def _query_api(path, data=None, *, method='POST'):
     url = API_BASE_URL + path
     try:
-        logger.info(f'Querying CF API at {url} with {data}')
+        logger.info('Querying CF API at %s', path)
         # Explicitly state encoding (though aiohttp accepts gzip by default)
         headers = {'Accept-Encoding': 'gzip'}
         if method.upper() == 'GET':

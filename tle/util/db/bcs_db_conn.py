@@ -1,3 +1,4 @@
+import os
 import time
 import random
 import asyncio
@@ -5,38 +6,24 @@ from google.cloud import firestore
 from google.oauth2 import service_account
 from functools import wraps
 
-# Initialize Firestore client globally
-cred = service_account.Credentials.from_service_account_file("therealbcs-firebase.json")
-client = firestore.AsyncClient(credentials=cred)
+# The Firestore SDK uses anonymous credentials when connected to its emulator.
+# Never load a service account for an emulator, including a misconfigured one.
+if "FIRESTORE_EMULATOR_HOST" in os.environ:
+    if not os.environ["FIRESTORE_EMULATOR_HOST"].strip():
+        raise RuntimeError("FIRESTORE_EMULATOR_HOST must contain a host and port")
+    client = firestore.AsyncClient(project="demo-bcs-staging")
+else:
+    cred = service_account.Credentials.from_service_account_file("therealbcs-firebase.json")
+    client = firestore.AsyncClient(credentials=cred)
 
 
-async def check_firestore_connection():
-    try:
-        # Attempt to read a document from a test collection
-        doc_ref = client.collection("test_connection").document("connection_check")
-        await asyncio.wait_for(doc_ref.set({"check": True}), timeout=2)
-        doc = await asyncio.wait_for(doc_ref.get(), timeout=2)
-        return doc.exists
-    except asyncio.TimeoutError:
-        print("Firestore connection check timed out.")
-        return False
-    except Exception as e:
-        print(f"Error checking Firestore connection: {e}")
-        return False
-
-
-async def wait_for_firestore_connection():
-    while not await check_firestore_connection():
-        print("Waiting for Firestore connection...")
-        await asyncio.sleep(0.3)
-
-
-# Wrapper function to ensure Firestore connection
 def ensure_firestore_connection(func):
+    # A separate test write doesn't guarantee the next operation will succeed.
+    # Bound the operation itself and propagate failures to the caller.
     @wraps(func)
     async def wrapper(*args, **kwargs):
-        await wait_for_firestore_connection()
-        return await func(*args, **kwargs)
+        async with asyncio.timeout(60):
+            return await func(*args, **kwargs)
 
     return wrapper
 
@@ -164,24 +151,19 @@ class LeagueDBConn:
         )
         last_league = await query.get()
 
+        batch = client.batch()
+        now = int(time.time())
         if last_league:
-            last_league_id = last_league[0].id
-            # Check if the last league already has an end time, if so, don't update
-            last_league = last_league[0].to_dict()
-            if last_league.get("season_end_time", None) == None:
-                await leagues_ref.document(last_league_id).update(
-                    {"season_end_time": int(time.time())}
-                )
-
-        season_start_time = int(time.time())
-        await leagues_ref.add(
-            {
-                "type": league_type,
-                "season": season,
-                "season_start_time": season_start_time,
-                "season_end_time": None,
-            }
-        )
+            previous = last_league[0].to_dict()
+            if previous["season"] + 1 != season:
+                raise ValueError("Unexpected season")
+            if previous.get("season_end_time") is None:
+                batch.update(last_league[0].reference, {"season_end_time": now})
+        batch.create(leagues_ref.document(f"{league_type}-{season}"), {
+            "type": league_type, "season": season, "season_start_time": now,
+            "season_end_time": None,
+        })
+        await batch.commit()
 
     @ensure_firestore_connection
     async def get_current_season(self, league_type):
@@ -211,82 +193,41 @@ class LeagueDBConn:
         return league[0].to_dict() if league else None
 
     @ensure_firestore_connection
-    async def add_contest(
-        self, contest_real_id: int, contest_type, contest_name, contest_url
-    ):
-        contests_ref = client.collection("contests")
-        query = contests_ref.where("contest_real_id", "==", contest_real_id).where(
-            "type", "==", contest_type
-        )
-        contests = await query.get()
-
-        for contest in contests:
-            # contest_id is int, contest.id is str
-            contest_id = int(contest.id)
-            contest_results_query = client.collection("contest_results").where(
-                "contest_id", "==", contest_id
-            )
-            contest_results = await contest_results_query.get()
-            for result in contest_results:
-                await result.reference.delete()
-            await contests_ref.document(contest.id).delete()
-
-        contest_data = {
-            "contest_real_id": contest_real_id,
-            "type": contest_type,
-            "name": contest_name,
-            "url": contest_url,
-            "timestamp": int(time.time()),
-        }
-
-        # random 10 digit contest id
-        contest_id = str(random.randint(10**9, (10**10) - 1))
-        new_contest_ref = await contests_ref.add(contest_data, contest_id)
-
-        self.contest_cache = None
-        await self.set_cache_false("contests")
-
-        return contest_id
-
-    # @ensure_firestore_connection
-    # async def add_contest_result(self, contestant_id, contest_id, rank, point):
-    #     contest_results_ref = client.collection('contest_results')
-
-    #     await contest_results_ref.add({
-    #         'contestant_id': contestant_id,
-    #         'contest_id': contest_id,
-    #         'rank': rank,
-    #         'point': point,
-    #         'timestamp': int(time.time())
-    #     })
-
-    @ensure_firestore_connection
-    async def add_contest_results(self, results, season_id=None, league_type=None):
+    async def replace_contest(self, real_id, kind, name, url, scores):
+        """Commit standings and contest together. Retain the original season on retries."""
+        if not scores or len({uid for uid, _, _ in scores}) != len(scores):
+            raise ValueError("Empty or duplicate contest results")
+        contests = client.collection("contests")
+        results = client.collection("contest_results")
+        existing = await contests.where("contest_real_id", "==", real_id).where("type", "==", kind).get()
+        if len(existing) > 1:
+            raise ValueError("Duplicate contest records require staff review")
         batch = client.batch()
-        contest_results_ref = client.collection("contest_results")
-        server_rank = 1
-        for contestant_id, contest_id, rank, point in results:
-            doc_ref = contest_results_ref.document()
-            batch.set(
-                doc_ref,
-                {
-                    "contestant_id": contestant_id,
-                    "contest_id": int(contest_id),
-                    "rank": rank,
-                    "point": point,
-                    "server_rank": server_rank,
-                    "timestamp": int(time.time()),
-                },
-            )
-            server_rank += 1
+        timestamp = int(time.time())
+        if existing:
+            contest = existing[0].reference
+            timestamp = existing[0].to_dict()["timestamp"]
+            old = await results.where("contest_id", "==", int(contest.id)).get()
+            for result in old:
+                batch.delete(result.reference)
+        else:
+            contest = contests.document(str(random.randint(10**9, 10**10 - 1)))
+        data = dict(contest_real_id=real_id, type=kind, name=name, url=url, timestamp=timestamp)
+        if existing:
+            batch.set(contest, data)
+        else:
+            batch.create(contest, data)
+        for position, (uid, rank, points) in enumerate(scores, 1):
+            batch.set(results.document(), dict(contestant_id=uid, contest_id=int(contest.id),
+                       rank=rank, point=points, server_rank=position, timestamp=timestamp))
+        for collection in ("bot_cache", "api_cache"):
+            # Results can be corrected after the season closes.
+            for cache in await client.collection(collection).get():
+                if cache.id == "contests" or cache.id.startswith("BPLS"):
+                    batch.update(cache.reference, {"cached": False})
         await batch.commit()
-
-        if not season_id or not league_type:
-            return
-        if (season_id, league_type) in self.leaderboard_cache:
-            del self.leaderboard_cache[(season_id, league_type)]
-            league_key = f"{league_type}S{season_id:02}"
-            await self.set_cache_false(league_key)
+        self.contest_cache = None
+        self.leaderboard_cache.clear()
 
     @ensure_firestore_connection
     async def get_season_results(self, season: int, league_type: str):
@@ -564,7 +505,6 @@ class CheatersDBConn:
         await batch.commit()
 
 
-print(__name__)
 
 
 async def main():

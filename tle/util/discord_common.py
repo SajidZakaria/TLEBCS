@@ -1,14 +1,13 @@
-import asyncio
 import logging
 import functools
 import random
+import shlex
 
 import discord
 from discord.ext import commands
 
 from tle.util import codeforces_api as cf
 from tle.util import db
-from tle.util import tasks
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +16,7 @@ _SUCCESS_GREEN = 0x28A745
 _ALERT_AMBER = 0xFFBF00
 
 
-def embed_neutral(desc, color=discord.Embed.Empty):
+def embed_neutral(desc, color=None):
     return discord.Embed(description=str(desc), color=color)
 
 
@@ -52,7 +51,7 @@ def color_embed(**kwargs):
 
 
 def set_author_footer(embed, user):
-    embed.set_footer(text=f'Requested by {user}', icon_url=user.avatar_url)
+    embed.set_footer(text=f'Requested by {user}', icon_url=user.display_avatar.url)
 
 
 def time_format(seconds):
@@ -118,16 +117,59 @@ async def bot_error_handler(ctx, exception):
         await ctx.send(embed=embed_alert('Commands are disabled in private channels'))
     elif isinstance(exception, commands.DisabledCommand):
         await ctx.send(embed=embed_alert('Sorry, this command is temporarily disabled'))
+    elif isinstance(exception, commands.CommandOnCooldown):
+        await ctx.send(f"Try again in {exception.retry_after:.0f} seconds.", ephemeral=True)
+    elif isinstance(exception, commands.CheckFailure):
+        await ctx.send("You do not have permission to use this command.", ephemeral=True)
     elif isinstance(exception, (cf.CodeforcesApiError, commands.UserInputError)):
-        await ctx.send(embed=embed_alert(exception))
+        await ctx.send(embed=embed_alert(exception), ephemeral=True)
     else:
-        msg = 'Ignoring exception in command {}:'.format(ctx.command)
-        exc_info = type(exception), exception, exception.__traceback__
-        extra = {
-            "message_content": ctx.message.content,
-            "jump_url": ctx.message.jump_url
-        }
-        logger.exception(msg, exc_info=exc_info, extra=extra)
+        logger.error("Command %s failed (%s)", ctx.command, type(exception).__name__,
+                     extra={"command_name": str(ctx.command)})
+        await ctx.send("The command failed. Check the result before retrying.", ephemeral=True)
+
+
+def split_options(value):
+    try:
+        return [item for item in shlex.split(value) if item]
+    except ValueError as error:
+        raise commands.BadArgument("Check the quotes in your options.") from error
+
+
+def reminder_times(minutes, additional):
+    try:
+        return [minutes, *map(int, split_options(additional))]
+    except ValueError as error:
+        raise commands.BadArgument("Use space-separated minutes.") from error
+
+
+async def member_list(ctx, member, others):
+    members = [member] if member else []
+    for token in split_options(others):
+        resolved = await commands.MemberConverter().convert(ctx, token)
+        if resolved in members:
+            raise commands.BadArgument("Choose distinct members.")
+        members.append(resolved)
+    return members
+
+
+async def lookup_member(guild, user_id):
+    member = guild.get_member(int(user_id))
+    if member is None:
+        try:
+            member = await guild.fetch_member(int(user_id))
+        except discord.NotFound as exc:
+            if exc.code != 10007:  # Unknown Member
+                raise
+    return member
+
+
+async def roster(guild):
+    expected = guild.member_count
+    members = {m.id: m async for m in guild.fetch_members(limit=None)}
+    if not expected or len(members) != expected or expected != guild.member_count or guild.unavailable:
+        raise commands.UserInputError("Incomplete member list. No roster changes applied.")
+    return members
 
 
 def once(func):

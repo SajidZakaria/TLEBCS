@@ -5,27 +5,31 @@ description = ""
 authors = ["meooow25 <soumiksarkar.3120@gmail.com>"]
 
 [tool.poetry.dependencies]
-python = "^3.8"
-"discord.py" = "^1.5.0"
-seaborn = "^0.10.1"
+python = ">=3.11,<3.13"
+"discord.py" = "^2.7.1"
+seaborn = "^0.13.2"
 lxml = "^4.6"
-pillow = "^9.0"
+pillow = "^11.0"
 pycairo = "^1.19.1"
-PyGObject = "^3.34.0"
-aiocache = "^0.11.1"
+PyGObject = ">=3.46,<3.52"
+aiocache = "^0.12.3"
 uvicorn = "^0.30.1"
 fastapi = "^0.111.0"
 requests = "^2.32.3"
-pango = "^0.0.1"
+pytz = "*"
+numpy = "^1.26"
+pandas = "^2.2"
+matplotlib = ">=3.8,<3.10"
+aiohttp = "^3.10"
 mee6-py-api = "^0.0.1"
 recordtype = "^1.4"
 firebase-admin = "^6.5.0"
 google-cloud-firestore = "^2.16.0"
-gcloud = "^0.18.3"
 
-[tool.poetry.dev-dependencies]
-pytest = "^3.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
 
 [build-system]
-requires = ["poetry>=0.12"]
-build-backend = "poetry.masonry.api"
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"

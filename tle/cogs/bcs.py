@@ -2,22 +2,22 @@ from os import environ
 
 
 import io
-import gi
-import os
 import html
 import time
 import math
 import json
-import cairo
-import requests
+import logging
+import functools
+import re
+from pathlib import Path
+from tle import constants
+from tle.util import discord_common, codeforces_api as cf
+from tle.util.reputation import Leaderboard, Requests, check_balance
+from tle.cogs.top_users import update_channels
 import asyncio
 import discord
-import selfcord
 import datetime
 
-gi.require_version("Pango", "1.0")
-gi.require_version("PangoCairo", "1.0")
-from gi.repository import Pango, PangoCairo
 
 from mee6_py_api import API
 from discord.ext import commands, tasks
@@ -30,8 +30,6 @@ from tle.util.db import xp_db, vjudge_db, league_db
 
 GUILD_ID = int(environ.get("GUILD_ID"))
 GIFT_ROLE = environ.get("GIFT_ROLE", "Gifter")
-REP_BOT_ID = int(environ.get("REP_BOT_ID"))
-SELFBOT_TOKEN = environ.get("SELFBOT_TOKEN")
 MOD_CHANNEL_ID = int(environ.get("MOD_CHANNEL_ID"))
 BYTECOIN_CHANNEL_ID = int(environ.get("BYTECOIN_CHANNEL_ID"))
 BCS_PRIZES_CHANNEL_ID = int(
@@ -43,9 +41,17 @@ TOTAL_BYTECOINS_CHANNEL_ID = int(environ.get("TOTAL_BYTECOINS_CHANNEL_ID", 0))
 BYTECOIN_VALUE_CHANNEL_ID = int(environ.get("BYTECOIN_VALUE_CHANNEL_ID", 0))
 LEAGUE_SEASON_CHANNEL_ID = int(environ.get("LEAGUE_SEASON_CHANNEL_ID", 0))
 
-last_role = {}
-xp_role_map = {}
-bytecoin_role_map = {}
+logger = logging.getLogger(__name__)
+
+
+def safe_job(func):
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            await func(*args, **kwargs)
+        except Exception as exc:
+            logger.error("%s failed (%s). Will retry next cycle.", func.__name__, type(exc).__name__)
+    return wrapper
 
 
 def rating_to_color(rating):
@@ -95,7 +101,7 @@ def get_leaderboard_image(rankings):
     WIDTH_UNIVERSITY = 0.25 * WIDTH
     LINE_HEIGHT = (HEIGHT - 2 * BORDER_MARGIN) / (15 + HEADER_SPACING)
 
-    # Cairo+Pango setup
+    from tle.util.rendering import cairo, Pango, PangoCairo
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, WIDTH, HEIGHT)
     context = cairo.Context(surface)
     context.set_line_width(1)
@@ -184,521 +190,207 @@ FONTS = [
 class BCS(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.selfbot = selfcord.Client()
-        self.bot.selfbot = self.selfbot
-        self.first = True
-        self.league_first = True
-
-        async def sos(bot, exception):
-            mod_channel = bot.get_channel(MOD_CHANNEL_ID)
-            await mod_channel.send(f"```{str(exception)}```")
-
-        self.bot.sos = sos
-
-    async def _init_roles(self):
-        guild = self.bot.get_guild(GUILD_ID)
-        roles = await guild.fetch_roles()
-
-        # - Elon Musk (if you have >= 2000 bytecoins)
-        # - Jeff Bezos (>= 1000 bytecoins)
-        # - Bill Gates (>= 500 bytecoins)
-        # - Mark Zuckerberg (>= 250 bytecoins)
-        # - Warren Buffett (>= 100 bytecoins)
-        # - BCS Preliminary (>= Level 10)
-        # - BCS Written (>= Level 15)
-        # - BCS Cadre (>= Level 20)
-
-        for role in roles:
-            if role.name.startswith("Warren Buffet"):
-                bytecoin_role_map[100] = role
-            if role.name.startswith("Mark Zuckerberg"):
-                bytecoin_role_map[250] = role
-            if role.name.startswith("Bill Gates"):
-                bytecoin_role_map[500] = role
-            if role.name.startswith("Jeff Bezos"):
-                bytecoin_role_map[1000] = role
-            if role.name.startswith("Elon Musk"):
-                bytecoin_role_map[2000] = role
-            if role.name.startswith("BCS Preliminary"):
-                xp_role_map[10] = role
-            if role.name.startswith("BCS Written"):
-                xp_role_map[15] = role
-            if role.name.startswith("BCS Cadre"):
-                xp_role_map[20] = role
-
-        # for key in sorted(bytecoin_role_map.keys()):
-        #     print(f"{key}: {bytecoin_role_map[key]}")
-
-    async def _get_bytecoin_role(self, bytecoins: int):
-        role = None
-
-        for key in sorted(bytecoin_role_map.keys(), reverse=True):
-            if bytecoins >= key:
-                role = bytecoin_role_map[key]
-                break
-        return role
-
-    async def _get_xp_role(self, xp: int):
-        role = None
-        for key in sorted(xp_role_map.keys(), reverse=True):
-            if xp >= key:
-                role = xp_role_map[key]
-                break
-        return role
+        self.board = Leaderboard(GUILD_ID)
+        self.requests = Requests(Path(constants.DB_DIR) / f"payouts-{GUILD_ID}.db")
+        self.contest_lock = asyncio.Lock()
+        self.season_lock = asyncio.Lock()
+        self.last_backup = None
+        self.last_tvl = -1800
+        self.last_role = {}
 
     @commands.Cog.listener()
     async def on_ready(self):
-        asyncio.create_task(self.selfbot.start(SELFBOT_TOKEN))
-        await self.selfbot.wait_until_ready()
+        if self.bot.get_guild(GUILD_ID):
+            for loop in (self.reconcile_coins, self.update_xp_roles, self.populate_contestants):
+                if not loop.is_running():
+                    loop.start()
 
-        print(self.selfbot.user.name)
-        await self._init_roles()
-        guild = self.bot.get_guild(GUILD_ID)
-        members = await guild.fetch_members().flatten()
-
-        for member in members:
-            if member.bot:
-                continue
-
-            now_role = None
-            for role in member.roles:
-                if role in bytecoin_role_map.values():
-                    now_role = role
-                    break
-            if now_role is not None:
-                last_role[member.id] = now_role
-
-        self.backup_yagpdb.start()
-        self.update_xp_roles.start()
-        self.update_total_coins.start()
-        self.populate_contestants.start()
-
-    @commands.Cog.listener()
-    async def on_message(self, message):
-        if message.guild.id != GUILD_ID:
-            return
-        if message.content.startswith("-setrep") or message.content.startswith(
-            "-giverep"
-        ):
-            user_id = message.content.split(" ")[1]
-            user_id = int(user_id.strip("<@!>"))
-
-            user = self.bot.get_user(user_id)
-            await asyncio.sleep(2)
-            await self._get_user_bytecoins(user)
-            return
-
-        # Message from YAGPDB
-        if message.author.id != REP_BOT_ID:
-            return
-        if not message.content.startswith("**"):
-            return
-
-        res = message.content.split("**")
-
-        guild = self.bot.get_guild(GUILD_ID)
-        member = discord.utils.get(guild.members, name=res[1].strip())
-
-        if member is None:
-            return
-
-        bytecoins = int(res[3].strip())
-        role = await self._get_bytecoin_role(bytecoins)
-
-        await member.remove_roles(*bytecoin_role_map.values())
-
-        if role == None:
-            return
-        try:
-            await member.add_roles(role)
-            print("Bytecoin role updated for", member.name)
-
-            if member.id in last_role and last_role[member.id] == role:
-                return
-
-            last_role[member.id] = role
-
-            channel = self.bot.get_channel(BYTECOIN_CHANNEL_ID)
-            gang = role.name.split("(")[1].split(")")[0]
-            text = f"Congratulations to {member.mention} for joining the {gang} and claiming the {role.mention} role. {member.name}'s current bytecoins are {bytecoins}."
-            await channel.send(text)
-        except Exception as e:
-            print(e)
+    def cog_unload(self):
+        for loop in (self.reconcile_coins, self.update_xp_roles, self.populate_contestants):
+            loop.cancel()
+        self.requests.db.close()
 
     @commands.Cog.listener()
     async def on_member_update(self, before, after):
-        await self.single_user_update(after)
+        tracked = set(ALLOWED_ROLES) | {rank.title for rank in cf.RATED_RANKS}
+        if [r.id for r in before.roles if r.name in tracked] != [r.id for r in after.roles if r.name in tracked]:
+            await self.single_user_update(after)
 
     @commands.Cog.listener()
     async def on_user_update(self, before, after):
         guild = self.bot.get_guild(GUILD_ID)
-        member = discord.utils.get(guild.members, id=before.id)
-        if member is None:
-            return
-        await self.single_user_update(member)
+        if guild and before.name != after.name:
+            member = await discord_common.lookup_member(guild, after.id)
+            if member:
+                await self.single_user_update(member)
 
     @commands.Cog.listener()
     async def on_member_join(self, member):
         await self.single_user_update(member)
 
-    @commands.group(brief="BCS commands", invoke_without_command=True)
+    @commands.hybrid_group(brief="BCS commands", invoke_without_command=True)
     async def bcs(self, ctx):
-        """All the custom commands for BCS"""
         await ctx.send_help(ctx.command)
 
-    @bcs.command(brief="hi")
+    @bcs.command(brief="Say hello")
     async def hello(self, ctx):
-        if ctx.guild.id != GUILD_ID:
-            return
-        channel = self.selfbot.get_channel(ctx.channel.id)
-        message = await channel.fetch_message(ctx.message.id)
-        # await message
-        await message.reply(f"**Hi {ctx.author.mention}**")
+        await ctx.send(f"**Hi {ctx.author.mention}**")
 
-    @bcs.command(brief="ranklist")
+    @bcs.command(brief="Show Codeforces standings")
     async def ranklist(self, ctx, contest_id: int):
-        if ctx.guild.id != GUILD_ID:
-            return
+        await self.bot.get_command("ranklist")(ctx, contest_id)
 
-        class EmptyContext:
-            pass
+    async def request_awards(self, reference, requester, title, awards, standings=None):
+        row, created = self.requests.submit(reference, requester, title, awards, standings)
+        if created:
+            channel = self.bot.get_channel(MOD_CHANNEL_ID)
+            if channel:
+                try:
+                    await channel.send(f"Bytecoin request #{row['id']} ({reference}) pending. "
+                                       "Review /bcs pending before claiming.")
+                except discord.HTTPException:
+                    logger.warning("Could not notify staff of a pending request")
+        return f"Request #{row['id']} is {row['status']}. No automatic payment."
 
-        ctx2 = EmptyContext()
-        ctx2.channel = ctx.channel
-        ctx2.guild = ctx.guild
-
-        cmd = self.bot.get_command("ranklist")
-        await cmd.__call__(ctx2, contest_id)
-
+    @bcs.command(brief="Record the contest and request prizes for its top 3 or 5 members")
     @commands.has_role("Bot Mod")
-    @bcs.command(brief="Gift bytecoins to top 3")
-    async def contest_update(self, ctx, contest_id: int, *, contest_name):
+    async def contest_update(self, ctx, contest_id: int, *, contest_name: str):
         if ctx.guild.id != GUILD_ID:
             return
-        # Official standings only: Codeforces no longer serves unofficial standings
-        # for regular contests via the API.
-        url = f"https://codeforces.com/api/contest.standings?contestId={contest_id}"
-        res = requests.get(url).json()
-        if res.get("status") != "OK":
-            raise commands.CommandError(f"Codeforces API error: {res.get('comment')}")
+        message = await self.record_contest(ctx, contest_id, contest_name, prizes=True)
+        await ctx.send(message, ephemeral=True)
 
-        coders = cf_common.user_db.get_handles_for_guild(ctx.guild.id)
-        handle_to_id = {}
-
-        for coder in coders:
-            handle_to_id[coder[1]] = coder[0]
-
-        rank = {}
-        participated = []
-        grifters = []
-        id_to_handle = {}
-        rankcount = 0
-        for coder in res["result"]["rows"]:
-            if coder["party"]["participantType"] not in [
-                "CONTESTANT",
-                "OUT_OF_COMPETITION",
-            ]:
-                continue
-            if coder["party"]["ghost"]:
-                continue
-            rankcount += 1
-            if coder["party"]["members"][0]["handle"] not in handle_to_id:
-                continue
-            handle = coder["party"]["members"][0]["handle"]
-            participated.append(handle_to_id[handle])
-            rank[participated[-1]] = rankcount
-            id_to_handle[participated[-1]] = handle
-            if coder["party"]["participantType"] == "CONTESTANT":
-                grifters.append(handle_to_id[handle])
-
-        await self.cf_update(participated, rank, contest_id, contest_name)
-
-        participated = grifters
-        mod_channel = self.bot.get_channel(MOD_CHANNEL_ID)
-
-        winners = (
-            5
-            if (
-                all(x in contest_name.lower() for x in ["div. 1", "div. 2"])
-                or "global" in contest_name.lower()
-            )
-            else 3
-        )
-        print(winners)
-        title = f"Top {winners} - {contest_name} - {contest_id}"
-
-        add_bytecoins = [35, 30, 25, 20, 15] if winners == 5 else [30, 25, 20]
-        description = f"**Congratulations** to the winners of {contest_name}. Here is a small gift from BCS:"
-        description += "\n\n"
-
-        mp = dict()
-        for i in range(3):
-            url = f"https://yagpdb.xyz/api/{GUILD_ID}/reputation/leaderboard?limit=100&offset={i*100}"
-            top_users = requests.get(url).json()
-            for user in top_users:
-                mp[user["user_id"]] = user["points"]
-            await asyncio.sleep(1)
-
-        self_mod_channel = self.selfbot.get_channel(MOD_CHANNEL_ID)
-        count = 0
-
-        prized = []
-        for i in range(len(participated)):
-            if count >= winners:
-                break
-
-            member = mod_channel.guild.get_member(participated[i])
-            if member is None:
-                continue
-            # if not any(role.id in ALLOWED_ROLES for role in member.roles):
-            #     continue
-
-            now_points = mp[participated[i]] if participated[i] in mp else 0
-            now = f"{count+1}. {id_to_handle[participated[i]]} ({rank[participated[i]]}) - {member.mention}"
-            now += f" => **+{add_bytecoins[count]} bytecoins**\n"
-
-            new_points = now_points + add_bytecoins[count]
-            await self_mod_channel.send(f"-setrep {member.mention} {new_points}")
-            await asyncio.sleep(5)
-
-            description += now
-            count += 1
-            prized.append(member)
-
-        embed = discord.Embed(title=title, description=description, color=0x00FF00)
-        channel = self.bot.get_channel(BCS_PRIZES_CHANNEL_ID)
-
-        await channel.send(embed=embed)
-
-        # for member in prized:
-        #     await self._get_user_bytecoins(member)
-        #     await asyncio.sleep(2.5)
-
+    @bcs.command(brief="Record a contest without requesting prizes")
     @commands.has_role("Bot Mod")
-    @bcs.command(brief="Test contest update")
-    async def contest_update2(self, ctx, contest_id: int, *, contest_name):
-        if ctx.guild.id != GUILD_ID:
-            return
-        # Official standings only.
-        url = f"https://codeforces.com/api/contest.standings?contestId={contest_id}"
-        res = requests.get(url).json()
-        if res.get("status") != "OK":
-            raise commands.CommandError(f"Codeforces API error: {res.get('comment')}")
+    async def contest_update2(self, ctx, contest_id: int, *, contest_name: str):
+        await ctx.send(await self.record_contest(ctx, contest_id, contest_name, prizes=False))
 
-        coders = cf_common.user_db.get_handles_for_guild(ctx.guild.id)
-        handle_to_id = {}
+    async def record_contest(self, ctx, contest_id, contest_name, *, prizes):
+        async with self.contest_lock:
+            reference = f"cf:{contest_id}"
+            previous = self.requests.find(reference)
+            if prizes and previous:
+                return f"Existing request #{previous['id']} is {previous['status']}. No new payout."
+            contest, _, rows = await cf.contest.standings(contest_id=contest_id)
+            if contest.phase != "FINISHED" or not rows:
+                raise commands.BadArgument("No final standings available.")
+            handles = {h.casefold(): uid for uid, h in cf_common.user_db.get_handles_for_guild(GUILD_ID)}
+            ranks, eligible, handles_by_user = {}, [], {}
+            position = 0
+            for row in rows:
+                party = row.party
+                if party.ghost or party.participantType not in ("CONTESTANT", "OUT_OF_COMPETITION"):
+                    continue
+                position += 1
+                handle = party.members[0].handle
+                uid = handles.get(handle.casefold())
+                if uid is None or uid in ranks:
+                    continue
+                if await discord_common.lookup_member(ctx.guild, uid) is None:
+                    continue
+                ranks[uid] = position
+                if party.participantType == "CONTESTANT":
+                    eligible.append(uid)
+                    handles_by_user[uid] = handle
+            if not ranks:
+                raise commands.BadArgument("No eligible linked contestants. Check registrations.")
+            await self.cf_update(list(ranks), ranks, contest_id, contest_name)
+            if not prizes or not eligible:
+                return "League updated without prizes."
+            name = contest_name.lower()
+            five = "global" in name or ("div. 1" in name and "div. 2" in name)
+            amounts = [35, 30, 25, 20, 15] if five else [30, 25, 20]
+            awards = list(zip(eligible, amounts))
+            standings = {uid: f"{handles_by_user[uid]} ({ranks[uid]})" for uid, _ in awards}
+            return await self.request_awards(reference, ctx.author.id,
+                f"Top {len(amounts)} - {contest_name} - {contest_id}", awards, standings)
 
-        for coder in coders:
-            handle_to_id[coder[1]] = coder[0]
+    async def _get_user_bytecoins(self, member):
+        return check_balance(await self.board.read(), member.id, 0)
 
-        rank = {}
-        participated = []
-        grifters = []
-        id_to_handle = {}
-        rankcount = 0
-        for coder in res["result"]["rows"]:
-            if coder["party"]["participantType"] not in [
-                "CONTESTANT",
-                "OUT_OF_COMPETITION",
-            ]:
-                continue
-            if coder["party"]["ghost"]:
-                continue
-            rankcount += 1
-            if coder["party"]["members"][0]["handle"] not in handle_to_id:
-                continue
-            handle = coder["party"]["members"][0]["handle"]
-            participated.append(handle_to_id[handle])
-            rank[participated[-1]] = rankcount
-            id_to_handle[participated[-1]] = handle
+    @bcs.command(brief="Check a fresh YAGPDB balance")
+    @commands.cooldown(1, 60, commands.BucketType.guild)
+    async def balance(self, ctx, member: discord.Member = None):
+        member = member or ctx.author
+        await ctx.send(f"{member.mention} has {await self._get_user_bytecoins(member)} Bytecoins.")
 
-        await self.cf_update(participated, rank, contest_id, contest_name)
+    async def manual(self, ctx, reference, awards):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", reference):
+            raise commands.BadArgument("Use a stable event ID (letters, numbers, hyphens or underscores).")
+        key = "manual:" + reference.lower()
+        if any(not 0 < abs(delta) <= 100 for _, delta in awards):
+            raise commands.BadArgument("Each nonzero adjustment must be within ±100.")
+        if not self.requests.find(key) and any(delta < 0 for _, delta in awards):
+            rows = await self.board.read()
+            for uid, delta in awards:
+                if delta < 0:
+                    check_balance(rows, uid, delta)
+        await ctx.send(await self.request_awards(key, ctx.author.id, key, awards), ephemeral=True)
 
-    async def _get_user_bytecoins(self, member: discord.Member):
-        channel = self.selfbot.get_channel(MOD_CHANNEL_ID)
-
-        await channel.send(f"-rep {member.mention}")
-
-        def check(message):
-            if message.author.id != REP_BOT_ID:
-                return False
-
-            res = message.content.split("**")
-            if len(res) < 4 or res[3].strip().isdigit() == False:
-                return False
-
-            name = res[1].strip()
-            return message.channel.id == channel.id and name == member.name
-
-        msg = await self.bot.wait_for("message", check=check)
-
-        res = msg.content.split("**")
-        bytecoins = int(res[3].strip())
-        await asyncio.sleep(1.5)
-        return bytecoins
-
+    @bcs.command(brief="Request a signed adjustment. Reuse the same reference on retries")
     @commands.has_any_role(TLE_ADMIN, TLE_MODERATOR, GIFT_ROLE)
-    @bcs.command(brief="setrep but with bot")
-    async def gift(self, ctx, member: discord.Member, amount: int):
-        if ctx.guild.id != GUILD_ID:
-            return
-        """Gives a member a certain amount of rep"""
+    async def gift(self, ctx, member: discord.Member, amount: int, reference: str):
+        await self.manual(ctx, reference, [(member.id, amount)])
 
-        if abs(amount) > 100:
-            await ctx.send(f"amount must be an integer in range [-100, 100]")
-            return
-
-        bytecoins = await self._get_user_bytecoins(member)
-
-        if -amount > bytecoins:
-            await ctx.send(f"{member} has only {bytecoins} bytecoins")
-            return
-
-        # print(name, bytecoins, rank)
-        channel = self.selfbot.get_channel(MOD_CHANNEL_ID)
-
-        await channel.send(f"-setrep {member.mention} {bytecoins + amount}")
-        try:
-            await ctx.send(
-                f"**{member.mention} has been given {amount} bytecoins and now has {bytecoins + amount} bytecoins**"
-            )
-        except AttributeError:
-            # means this has been sent from contest_update
-            pass
-        await self._get_user_bytecoins(member)
-
-    async def _gift(
-        self, channel: discord.TextChannel, member: discord.Member, amount: int
-    ):
-        cmd = self.bot.get_command("bcs gift")
-        await cmd.__call__(channel, member, amount)
-
+    @bcs.command(brief="Split a collaborative prize with 40, 35 and 30 caps")
     @commands.has_any_role(TLE_ADMIN, TLE_MODERATOR, GIFT_ROLE)
-    @bcs.command(brief="gift for collaborative contests")
-    async def giftcc(self, ctx, *, cmd_txt):
-        if ctx.guild.id != GUILD_ID:
-            return
-        parsed = cmd_txt.split()
-        if len(parsed) != 4:
-            await ctx.send(
-                f"Invalid command format. Use `bcs giftcc <@member1> <@member2> <@member3> <amount>`"
-            )
-            return
+    async def giftcc(self, ctx, reference: str, amount: int, first: discord.Member,
+                     second: discord.Member = None, third: discord.Member = None):
+        if amount <= 0:
+            raise commands.BadArgument("A collaborative prize must be positive.")
+        entrants = [(m, cap) for m, cap in zip((first, second, third), (40, 35, 30)) if m]
+        await self.manual(ctx, reference, [(m.id, min(cap, amount // len(entrants)))
+                                          for m, cap in entrants])
 
-        member1 = None
-        member2 = None
-        member3 = None
-
-        try:
-            user_id1 = (
-                (parsed[0][3:-1] if parsed[0][2] == "!" else parsed[0][2:-1])
-                if parsed[0][1] == "@"
-                else parsed[0]
-            )
-            user_id2 = (
-                (parsed[1][3:-1] if parsed[1][2] == "!" else parsed[1][2:-1])
-                if parsed[1][1] == "@"
-                else parsed[1]
-            )
-            user_id3 = (
-                (parsed[2][3:-1] if parsed[2][2] == "!" else parsed[2][2:-1])
-                if parsed[2][1] == "@"
-                else parsed[2]
-            )
-
-            user_id1 = int(user_id1) if user_id1.isdigit() else user_id1
-            user_id2 = int(user_id2) if user_id2.isdigit() else user_id2
-            user_id3 = int(user_id3) if user_id3.isdigit() else user_id3
-
-            member1 = ctx.guild.get_member(user_id1)
-            member2 = ctx.guild.get_member(user_id2)
-            member3 = ctx.guild.get_member(user_id3)
-            amount = int(parsed[3])
-
-        except Exception as e:
-            print(e)
-            await ctx.send(
-                f"Invalid command format. Use `bcs giftcc <@member1> <@member2> <@member3> <amount>`"
-            )
-            return
-
-        count = 0
-        if member1 != None:
-            count += 1
-        if member2 != None:
-            count += 1
-        if member3 != None:
-            count += 1
-
-        amount1 = min(40, amount // count)
-        amount2 = min(35, amount // count)
-        amount3 = min(30, amount // count)
-
-        if member1 != None:
-            await self._gift(ctx.channel, member1, amount1)
-        await asyncio.sleep(1)
-        if member2 != None:
-            await self._gift(ctx.channel, member2, amount2)
-        await asyncio.sleep(1)
-        if member3 != None:
-            await self._gift(ctx.channel, member3, amount3)
-
+    @bcs.command(brief="Request 25, 20 and 15 Bytecoins for SSC winners")
     @commands.has_any_role(TLE_ADMIN, TLE_MODERATOR, GIFT_ROLE)
-    @bcs.command(brief="gift for collaborative contests")
-    async def giftssc(self, ctx, *, cmd_txt):
-        if ctx.guild.id != GUILD_ID:
-            return
-        parsed = cmd_txt.split()
-        if len(parsed) != 3:
-            await ctx.send(
-                f"Invalid command format. Use `bcs giftssc <@member1> <@member2> <@member3>`"
-            )
-            return
+    async def giftssc(self, ctx, reference: str, first: discord.Member,
+                      second: discord.Member = None, third: discord.Member = None):
+        await self.manual(ctx, reference, [(m.id, amount) for m, amount in
+                          zip((first, second, third), (25, 20, 15)) if m])
 
-        member1 = None
-        member2 = None
-        member3 = None
+    @bcs.command(brief="List unpaid requests after an optional request number")
+    @commands.has_any_role(TLE_ADMIN, TLE_MODERATOR)
+    async def pending(self, ctx, after: int = 0):
+        lines = []
+        for row in self.requests.pending(after):
+            changes = ", ".join(f"{uid} {delta:+}" for uid, delta in json.loads(row["awards"]))
+            lines.append(f"#{row['id']} {row['reference']} by {row['requester']} "
+                         f"{row['status']} {row['operator'] or ''}\n{changes}")
+        await ctx.send("\n".join(lines) or "No outstanding requests.", ephemeral=True)
 
-        try:
-            user_id1 = (
-                (parsed[0][3:-1] if parsed[0][2] == "!" else parsed[0][2:-1])
-                if parsed[0][1] == "@"
-                else parsed[0]
-            )
-            user_id2 = (
-                (parsed[1][3:-1] if parsed[1][2] == "!" else parsed[1][2:-1])
-                if parsed[1][1] == "@"
-                else parsed[1]
-            )
-            user_id3 = (
-                (parsed[2][3:-1] if parsed[2][2] == "!" else parsed[2][2:-1])
-                if parsed[2][1] == "@"
-                else parsed[2]
-            )
+    @bcs.command(brief="Take exclusive responsibility for a manual YAGPDB payout")
+    @commands.has_any_role(TLE_ADMIN, TLE_MODERATOR)
+    async def claim(self, ctx, number: int):
+        row = self.requests.claim(number, ctx.author.id)
+        instructions = ["Check live balances and YAGPDB logs first. Never overdraw or repeat an adjustment.",
+                        "Use YAGPDB as authorized staff, then /bcs settle after verification."]
+        for uid, delta in json.loads(row["awards"]):
+            action = "give" if delta > 0 else "take"
+            instructions.append(f"YAGPDB /rep {action} · user {uid} · amount {abs(delta)}")
+        await ctx.send("\n".join(instructions), ephemeral=True)
 
-            user_id1 = int(user_id1) if user_id1.isdigit() else user_id1
-            user_id2 = int(user_id2) if user_id2.isdigit() else user_id2
-            user_id3 = int(user_id3) if user_id3.isdigit() else user_id3
+    @bcs.command(brief="Attest that all payments were verified, or cancel a completely unpaid claim")
+    @commands.has_any_role(TLE_ADMIN, TLE_MODERATOR)
+    async def settle(self, ctx, number: int, paid: bool):
+        row = self.requests.settle(number, ctx.author.id, paid)
+        await ctx.send(f"Recorded #{number} as {row['status']} by staff attestation.", ephemeral=True)
+        if paid and row["reference"].startswith(("cf:", "xp:")):
+            standings = json.loads(row["standings"])
+            details = "\n".join(f"{i}. {standings.get(str(uid), '')} <@{uid}> **{delta:+} Bytecoins**"
+                                for i, (uid, delta) in enumerate(json.loads(row["awards"]), 1))
+            await self.bot.get_channel(BCS_PRIZES_CHANNEL_ID).send(
+                embed=discord.Embed(title=row["title"][:256], description=details, color=0x00FF00))
 
-            member1 = ctx.guild.get_member(user_id1)
-            member2 = ctx.guild.get_member(user_id2)
-            member3 = ctx.guild.get_member(user_id3)
-
-        except Exception as e:
-            print(e)
-            await ctx.send(
-                f"Invalid command format. Use `bcs giftssc <@member1> <@member2> <@member3> <amount>`"
-            )
-            return
-
-        if member1 != None:
-            await self._gift(ctx.channel, member1, 25)
-        await asyncio.sleep(1)
-        if member2 != None:
-            await self._gift(ctx.channel, member2, 20)
-        await asyncio.sleep(1)
-        if member3 != None:
-            await self._gift(ctx.channel, member3, 15)
+    @bcs.command(brief="Reopen a cancelled request after checking every recipient in YAGPDB")
+    @commands.has_any_role(TLE_ADMIN, TLE_MODERATOR)
+    @discord.app_commands.describe(confirmed_unpaid="Confirm the logs show no adjustment for any recipient")
+    async def reopen(self, ctx, number: int, confirmed_unpaid: bool):
+        if not confirmed_unpaid:
+            raise commands.BadArgument("Verify that the entire request is unpaid before reopening.")
+        row = self.requests.reopen(number, ctx.author.id)
+        await ctx.send(f"Request #{number} ({row['reference']}) is pending again. "
+                       "Review /bcs pending and claim it before paying.", ephemeral=True)
 
     @commands.has_any_role(TLE_ADMIN, TLE_MODERATOR, "Contest Manager")
     @bcs.command(brief="add vjudge ssc ranklist to league")
@@ -712,12 +404,11 @@ class BCS(commands.Cog):
             excluded = [x.strip() for x in exclude.split(",")]
         except:
             await ctx.send(
-                "Invalid excluded list. Use `;bcs update_ssc_result <contest_id> user_name1, user_name2, ...`"
+                "Invalid excluded list. Use `/bcs update_ssc_result <contest_id> user_name1, user_name2, ...`"
             )
             return
 
         excluded = [x for x in excluded if x != ""]
-        result, title = await vjudge_scraper(contest_id)
         good_participants = []
         excluded_count = 0
         for user in result:
@@ -730,10 +421,6 @@ class BCS(commands.Cog):
         for i, user in enumerate(result):
             user["rank"] = i + 1
 
-        id = await league_db.add_contest(
-            contest_id, "VJudge", contest_name, contest_url
-        )
-
         arank = 0
         batch = []
         for user in result:
@@ -744,9 +431,9 @@ class BCS(commands.Cog):
 
             arank += 1
             add = math.ceil(1000.0 / (arank + 4))
-            batch.append((user_id, id, user["rank"], add))
-        league = await league_db.get_current_season("BPL")
-        await league_db.add_contest_results(batch, league["season"], league["type"])
+            batch.append((user_id, user["rank"], add))
+        async with self.contest_lock:
+            await league_db.replace_contest(contest_id, "VJudge", contest_name, contest_url, batch)
 
         title = f"UPDATED - SSC - {contest_id}"
         description = f"**Total valid participants:** {len(result)}\n"
@@ -757,7 +444,7 @@ class BCS(commands.Cog):
             embed=discord.Embed(title=title, description=description, color=0x00FF00)
         )
 
-    @commands.group(brief="Vjudge commands", invoke_without_command=True)
+    @commands.hybrid_group(brief="Vjudge commands", invoke_without_command=True)
     async def vjudge(self, ctx):
         await ctx.send_help(ctx.command)
 
@@ -775,7 +462,7 @@ class BCS(commands.Cog):
         other_user = await vjudge_db.get_id_from_vjudge_handle(handle)
         if other_user is not None:
             await ctx.send(
-                f"**The handle `{handle}` is already taken by {self.bot.get_user(other_user)}**"
+                f"**The handle `{handle}` is already taken by {self.bot.get_user(other_user) or other_user}**"
             )
             return
 
@@ -813,19 +500,15 @@ class BCS(commands.Cog):
     async def set_handle(self, ctx, member: discord.Member, handle: str):
         if ctx.guild.id != GUILD_ID:
             return
-        user = await vjudge_db.get_vjudge_user(member.id)
-
         other_user = await vjudge_db.get_id_from_vjudge_handle(handle)
         if other_user is not None and other_user != member.id:
             await ctx.send(
-                f"**The handle `{handle}` is already taken by {self.bot.get_user(other_user)}**"
+                f"**The handle `{handle}` is already taken by {self.bot.get_user(other_user) or other_user}**"
             )
             return
 
-        if user is not None:
-            await vjudge_db.remove_vjudge_user(member.id)
-
         await vjudge_db.add_vjudge_user(member.id, handle)
+        await self.single_user_update(member)
         await ctx.send(
             f"**{member.mention}'s vjudge handle has been set to `{handle}`**"
         )
@@ -841,6 +524,7 @@ class BCS(commands.Cog):
             return
 
         await vjudge_db.remove_vjudge_user(member.id)
+        await self.single_user_update(member)
         await ctx.send(f"**{member.mention}'s vjudge handle has been removed**")
 
     async def _get_bytecoin_value(self):
@@ -849,117 +533,125 @@ class BCS(commands.Cog):
         value = float(name.split(":")[1].split(" ")[1])
         return value
 
-    async def _total_coins(self):
-        channel = self.bot.get_channel(TOTAL_BYTECOINS_CHANNEL_ID)
-        if channel is None:
+    @staticmethod
+    def tiers(guild, labels):
+        result = {}
+        for value, label in labels.items():
+            matches = [r for r in guild.roles if r.name.startswith(label)]
+            if len(matches) != 1:
+                raise RuntimeError("Missing or ambiguous tier configuration")
+            result[value] = matches[0]
+        return result
+
+    async def apply_coins(self, guild, rows):
+        tiers = self.tiers(guild, {100: "Warren Buffet", 250: "Mark Zuckerberg",
+                                   500: "Bill Gates", 1000: "Jeff Bezos", 2000: "Elon Musk"})
+        for uid, row in rows.items():
+            member = guild.get_member(uid)
+            if not member or member.bot:
+                continue  # Missing leaderboard entries and cache misses never clear roles.
+            points = row["points"]
+            tier = max((k for k in tiers if k <= points), default=0)
+            desired = tiers.get(tier)
+            held = [role for role in member.roles if role in tiers.values()]
+            try:
+                added = desired and desired not in held
+                if added:
+                    await member.add_roles(desired)
+                obsolete = [r for r in held if r != desired]
+                if obsolete:
+                    await member.remove_roles(*obsolete)
+                previous = self.last_role.get(uid)
+                self.last_role[uid] = tier
+                if added and previous != tier:
+                    channel = self.bot.get_channel(BYTECOIN_CHANNEL_ID)
+                    if not channel:
+                        logger.warning("Bytecoin channel unavailable")
+                        continue
+                    await channel.send(
+                        f"Congratulations {member.mention} on joining {desired.mention} "
+                        f"with {points} Bytecoins!")
+            except discord.HTTPException:
+                logger.warning("Bytecoin role or notification failed")
+
+    @tasks.loop(minutes=10)
+    @safe_job
+    async def reconcile_coins(self):
+        guild = self.bot.get_guild(GUILD_ID)
+        if not guild or guild.unavailable:
             return
-
-        coins = 0
-        mp = dict()
-        for i in range(5):
-            url = f"https://yagpdb.xyz/api/{GUILD_ID}/reputation/leaderboard?limit=100&offset={i*100}"
-            resp = requests.get(url).json()
-            for user in resp:
-                mp[user["user_id"]] = user["points"]
-
-        for user_id, points in mp.items():
-            coins += points
-
-        value = await self._get_bytecoin_value()
-
-        await channel.edit(name=f"TVL: {int(value*coins)} BDT")
-
-    @tasks.loop(minutes=30)
-    async def update_total_coins(self):
-        await self.bot.wait_until_ready()
-        await self._total_coins()
+        rows = await self.board.read()
+        today = datetime.date.today()
+        if self.last_backup != today:
+            path = Path(constants.DATA_DIR, "backup", f"backup_{today}.json")
+            path.parent.mkdir(exist_ok=True)
+            if not path.exists():
+                temp = path.with_suffix(".tmp")
+                temp.write_text(json.dumps({uid: r["points"] for uid, r in rows.items()}))
+                temp.replace(path)
+            self.last_backup = today
+        try:
+            await self.apply_coins(guild, rows)
+        except RuntimeError:
+            logger.warning("Check Bytecoin tier configuration")
+        await update_channels(self.bot, rows)
+        channel = self.bot.get_channel(TOTAL_BYTECOINS_CHANNEL_ID)
+        if channel and time.monotonic() >= self.last_tvl + 1800:
+            value = await self._get_bytecoin_value()
+            total = sum(r["points"] for r in rows.values())
+            await channel.edit(name=f"TVL: {int(value * total)} BDT")
+            self.last_tvl = time.monotonic()
 
     @tasks.loop(minutes=5)
+    @safe_job
     async def update_xp_roles(self):
-        await self.bot.wait_until_ready()
-
-        mee6API = API(GUILD_ID)
-        leaderboard_pages = await mee6API.levels.get_all_leaderboard_pages()
-
-        mp = {}
-        for page in leaderboard_pages:
-            for player in page["players"]:
-                if player["level"] >= 10:
-                    mp[int(player["id"])] = player["level"]
-
         guild = self.bot.get_guild(GUILD_ID)
-        if guild is None:
-            return
-
-        for member in guild.members:
-            if member.bot or member.id not in mp:
+        tiers = self.tiers(guild, {10: "BCS Preliminary", 15: "BCS Written", 20: "BCS Cadre"})
+        api = API(GUILD_ID)
+        levels = {}
+        async with asyncio.timeout(180):
+            for page in range(100):
+                players = (await api.levels.get_leaderboard_page(page))["players"]
+                if not players:
+                    break
+                for player in players:
+                    uid = int(player["id"])
+                    if uid in levels or type(player["level"]) is not int:
+                        raise ValueError("Invalid XP leaderboard")
+                    levels[uid] = player["level"]
+                await asyncio.sleep(1)
+            else:
+                raise ValueError("Incomplete XP leaderboard")
+        previous = dict(await xp_db.get_all_users())
+        for uid, level in levels.items():
+            member = guild.get_member(uid)
+            if not member or member.bot or level < 10:
                 continue
-
-            prev_level = await xp_db.get_level(member.id)
-            cur_level = mp[member.id]
-
-            prev_role = await self._get_xp_role(prev_level)
-            cur_role = await self._get_xp_role(cur_level)
-
-            if prev_role == cur_role:
+            threshold = max(k for k in tiers if level >= k)
+            role = tiers[threshold]
+            try:
+                if role not in member.roles:
+                    await member.add_roles(role)
+                obsolete = [r for r in member.roles if r in tiers.values() and r != role]
+                if obsolete:
+                    await member.remove_roles(*obsolete)
+            except discord.HTTPException:
+                logger.warning("XP role update failed")
                 continue
-
-            print(cur_role)
-
-            await member.remove_roles(*xp_role_map.values())
-            await member.add_roles(cur_role)
-
-            await xp_db.add_user(member.id, cur_level)
-
-            mod_channel = self.bot.get_channel(MOD_CHANNEL_ID)
-            prize_channel = self.bot.get_channel(BCS_PRIZES_CHANNEL_ID)
-            text = f"{member.mention} Congratulations on reaching Level {cur_level}. You now have the `{cur_role.name}` role."
-
-            if cur_role.name == "BCS Preliminary":
-                amount = 30
-            if cur_role.name == "BCS Written":
-                amount = 40
-            if cur_role.name == "BCS Cadre":
-                amount = 50
-
-            text += f" (+{amount} Bytecoins)"
-            await prize_channel.send(text)
-            await self._gift(mod_channel, member, amount)
+            if previous.get(uid, 1) >= threshold:
+                continue
+            amount = {10: 30, 15: 40, 20: 50}[threshold]
+            await self.request_awards(f"xp:{uid}:{threshold}", self.bot.user.id,
+                f"Congratulations on reaching level {level} ({role.name})!", [(uid, amount)])
+            await xp_db.add_user(uid, level)
 
     @tasks.loop(hours=24)
-    async def backup_yagpdb(self):
-        await self.bot.wait_until_ready()
-        if self.first is True:
-            self.first = False
-            return
-
-        mp = dict()
-
-        for i in range(3):
-            url = f"https://yagpdb.xyz/api/{GUILD_ID}/reputation/leaderboard?limit=100&offset={i*100}"
-            top_users = requests.get(url).json()
-            for user in top_users:
-                mp[user["user_id"]] = user["points"]
-            await asyncio.sleep(3)
-
-        file_name = f"data/backup/backup_{datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.json"
-        json.dump(mp, open(file_name, "w"))
-
-    #################################################
-    ######### LEAGUE AND STUFFS START HERE #########
-    #################################################
-
-    @tasks.loop(hours=24)
+    @safe_job
     async def populate_contestants(self):
-        if self.league_first is True:
-            self.league_first = False
-            return
-
-        print("START")
-
         guild = self.bot.get_guild(GUILD_ID)
-        members = await guild.fetch_members().flatten()
+        members = (await discord_common.roster(guild)).values()
         vjudge_contestants = await vjudge_db.get_all_vjudge_users()
+        recorded = await league_db.get_league_contestants()
 
         batch = []
         for member in members:
@@ -976,9 +668,9 @@ class BCS(commands.Cog):
                 cf_rating = None
             else:
                 user = cf_common.user_db.fetch_cf_user(handle)
-                cf_rating = user.rating
+                cf_rating = user.rating if user else None
 
-            if not (uni or cf_handle or vjudge_handle):
+            if not (uni or cf_handle or vjudge_handle or member.id in recorded):
                 continue
 
             if not cf_handle:
@@ -987,15 +679,15 @@ class BCS(commands.Cog):
                 vjudge_handle = "N/A"
             if not uni:
                 uni = "N/A"
-            if not cf_rating:
+            if cf_rating is None:
                 cf_rating = "N/A"
             batch.append((member.id, name, cf_handle, vjudge_handle, uni, cf_rating))
 
-        await league_db.add_contestants(batch)
-        print("DONE")
+        for start in range(0, len(batch), 400):
+            await league_db.add_contestants(batch[start:start + 400])
 
     async def single_user_update(self, member: discord.Member):
-        if member.bot:
+        if member.bot or member.guild.id != GUILD_ID:
             return
 
         guild = self.bot.get_guild(GUILD_ID)
@@ -1009,9 +701,9 @@ class BCS(commands.Cog):
             cf_rating = None
         else:
             user = cf_common.user_db.fetch_cf_user(handle)
-            cf_rating = user.rating
+            cf_rating = user.rating if user else None
 
-        if not (uni or cf_handle or vjudge_handle):
+        if not (uni or cf_handle or vjudge_handle) and not await league_db.get_contestant(member.id):
             return
 
         if not cf_handle:
@@ -1020,43 +712,38 @@ class BCS(commands.Cog):
             vjudge_handle = "N/A"
         if not uni:
             uni = "N/A"
-        if not cf_rating:
+        if cf_rating is None:
             cf_rating = "N/A"
 
         await league_db.add_contestant(
             member.id, name, cf_handle, vjudge_handle, uni, cf_rating
         )
 
-    @commands.group(brief="league commands", invoke_without_command=True)
+    @commands.hybrid_group(brief="league commands", invoke_without_command=True)
     async def league(self, ctx):
         await ctx.send_help(ctx.command)
 
     @league.command(brief="start a new league")
     @commands.has_any_role(TLE_ADMIN, TLE_MODERATOR)
-    async def new(self, ctx):
+    @discord.app_commands.describe(season="Next internal season number (displayed BPL season + 3)",
+                                   confirm="Choose True to close the current season and start the next")
+    async def new(self, ctx, season: int, confirm: bool = False):
         if ctx.guild.id != GUILD_ID:
             return
-        await ctx.send("Are you sure you want to start a new league? (y/n)")
-        try:
-            msg = await self.bot.wait_for(
-                "message",
-                timeout=30.0,
-                check=lambda m: m.author == ctx.author and m.channel == ctx.channel,
-            )
-        except asyncio.TimeoutError:
-            await ctx.send("Timed out.")
+        if not confirm:
+            await ctx.send("No changes. Set confirm to true to start a new league.")
             return
-
-        if msg.content.lower() != "y":
-            await ctx.send("Aborted.")
-            return
-
-        new_season = (await league_db.get_current_season("BPL"))["season"] + 1
-        await league_db.start_new_league("BPL", new_season)
-        await ctx.send("New league started.")
+        async with self.season_lock:
+            current = (await league_db.get_current_season("BPL"))["season"]
+            if season != current + 1:
+                raise commands.BadArgument(f"Next season must be {current + 1}.")
+            new_season = season
+            await league_db.start_new_league("BPL", new_season)
+        await ctx.send("New league started.", ephemeral=True)
 
         channel = self.bot.get_channel(LEAGUE_SEASON_CHANNEL_ID)
-        await channel.edit(name=f"BPL Season: {new_season - 3}")
+        if channel:
+            await channel.edit(name=f"BPL Season: {new_season - 3}")
 
     @league.command(brief="Leaderboard for each season")
     async def leaderboard(self, ctx, season: int = None):
@@ -1141,22 +828,7 @@ class BCS(commands.Cog):
         await ctx.reply(embed=embed)
 
     async def cf_update(self, participated, rank, contest_id: int, contest_name):
-        print("START CF UPDATE")
-        # this id is the incremental id of the contest in the database
         contest_url = f"https://codeforces.com/contest/{contest_id}"
-        id = await league_db.add_contest(
-            contest_id, "CodeForces", contest_name, contest_url
-        )
-
-        ranklist = []
-
-        guild = self.bot.get_guild(GUILD_ID)
-        for user_id in participated:
-            member = guild.get_member(int(user_id))
-            if member is None:
-                continue
-            ranklist.append(user_id)
-
         batch = []
         if "div. 3" in contest_name.lower():
             score_ub = 1000.0
@@ -1168,14 +840,11 @@ class BCS(commands.Cog):
             score_ub = 1800.0
             slope = 5
 
-        for i, user_id in enumerate(ranklist):
+        for i, user_id in enumerate(participated):
             points = int(math.ceil(score_ub / (i + 1 + slope)))
-            batch.append((user_id, id, rank[user_id], points))
+            batch.append((user_id, rank[user_id], points))
 
-        league = await league_db.get_current_season("BPL")
-        await league_db.add_contest_results(batch, league["season"], league["type"])
-
-        print("DONE CF UPDATE")
+        await league_db.replace_contest(contest_id, "CodeForces", contest_name, contest_url, batch)
 
     async def get_member(self, user_id):
         member = await league_db.get_contestant(user_id)
@@ -1186,5 +855,5 @@ class BCS(commands.Cog):
         return name, cf_handle, vjudge_handle, university
 
 
-def setup(bot):
-    bot.add_cog(BCS(bot))
+async def setup(bot):
+    await bot.add_cog(BCS(bot))

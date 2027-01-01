@@ -94,13 +94,20 @@ def check_if_allow_self_register(ctx):
     return True
 
 
+async def require_member(guild, uid):
+    member = await discord_common.lookup_member(guild, uid)
+    if member is None:
+        raise DuelCogError("Duelist no longer in the server.")
+    return member
+
+
 class Dueling(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.converter = commands.MemberConverter()
         self.draw_offers = {}
 
-    @commands.group(brief='Duel commands',
+    @commands.hybrid_group(brief='Duel commands',
                     invoke_without_command=True)
     async def duel(self, ctx):
         """Group for commands pertaining to duels"""
@@ -130,13 +137,15 @@ class Dueling(commands.Cog):
         await ctx.send(f'{ctx.author.mention} successfully registered as a duelist')
 
     @duel.command(brief='Challenge to a duel', usage='opponent [rating] [+tag..] [~tag..]')
-    async def challenge(self, ctx, opponent: discord.Member, *args):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def challenge(self, ctx, opponent: discord.Member, args: str = ""):
         """Challenge another server member to a duel. Problem difficulty will be the lesser of duelist ratings minus 400. You can alternatively specify a different rating. 
         The duel will be unrated if specified rating is above the default value or tags are used to choose a problem. The challenge expires if ignored for 5 minutes."""
+        args = discord_common.split_options(args)
         challenger_id = ctx.author.id
         challengee_id = opponent.id
 
-        await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author), '!' + str(opponent)))
+        await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author.id), '!' + str(opponent.id)))
         userids = [challenger_id, challengee_id]
         handles = [cf_common.user_db.get_handle(
             userid, ctx.guild.id) for userid in userids]
@@ -217,7 +226,7 @@ class Dueling(commands.Cog):
                 f'{ctx.author.mention}, you are not being challenged!')
 
         duelid, challenger = active
-        challenger = ctx.guild.get_member(challenger)
+        challenger = await require_member(ctx.guild, challenger)
         cf_common.user_db.cancel_duel(duelid, Duel.DECLINED)
         message = f'`{ctx.author.mention}` declined a challenge by {challenger.mention}.'
         embed = discord_common.embed_alert(message)
@@ -231,7 +240,7 @@ class Dueling(commands.Cog):
                 f'{ctx.author.mention}, you are not challenging anyone.')
 
         duelid, challengee = active
-        challengee = ctx.guild.get_member(challengee)
+        challengee = await require_member(ctx.guild, challengee)
         cf_common.user_db.cancel_duel(duelid, Duel.WITHDRAWN)
         message = f'{ctx.author.mention} withdrew a challenge to `{challengee.mention}`.'
         embed = discord_common.embed_alert(message)
@@ -245,7 +254,7 @@ class Dueling(commands.Cog):
                 f'{ctx.author.mention}, you are not being challenged.')
 
         duelid, challenger_id, name = active
-        challenger = ctx.guild.get_member(challenger_id)
+        challenger = await require_member(ctx.guild, challenger_id)
         await ctx.send(f'Duel between {challenger.mention} and {ctx.author.mention} starting in 15 seconds!')
         await asyncio.sleep(15)
 
@@ -294,8 +303,8 @@ class Dueling(commands.Cog):
             await ctx.send(f'Wait a bit, {ctx.author.mention}. A submission is still being judged.')
             return
 
-        challenger = ctx.guild.get_member(challenger_id)
-        challengee = ctx.guild.get_member(challengee_id)
+        challenger = await require_member(ctx.guild, challenger_id)
+        challengee = await require_member(ctx.guild, challengee_id)
 
         if challenger_time and challengee_time:
             if challenger_time != challengee_time:
@@ -340,7 +349,7 @@ class Dueling(commands.Cog):
         if not duelid in self.draw_offers:
             self.draw_offers[duelid] = ctx.author.id
             offeree_id = challenger_id if ctx.author.id != challenger_id else challengee_id
-            offeree = ctx.guild.get_member(offeree_id)
+            offeree = await require_member(ctx.guild, offeree_id)
             await ctx.send(f'{ctx.author.mention} is offering a draw to {offeree.mention}!')
             return
 
@@ -348,7 +357,7 @@ class Dueling(commands.Cog):
             await ctx.send(f'{ctx.author.mention}, you\'ve already offered a draw.')
             return
 
-        offerer = ctx.guild.get_member(self.draw_offers[duelid])
+        offerer = await require_member(ctx.guild, self.draw_offers[duelid])
         embed = complete_duel(duelid, ctx.guild.id, Winner.DRAW,
                               offerer, ctx.author, now, 0.5, dtype)
         await ctx.send(f'{ctx.author.mention} accepted draw offer by {offerer.mention}.', embed=embed)
@@ -451,7 +460,7 @@ class Dueling(commands.Cog):
         message = discord.utils.escape_mentions(f'`{member1.display_name}` ({w}/{d}/{l}) `{member2.display_name}`')
         pages = self._paginate_duels(
             data, message, ctx.guild.id, False)
-        paginator.paginate(self.bot, ctx.channel, pages,
+        await paginator.paginate(self.bot, ctx, pages,
                            wait_time=5 * 60, set_pagenum_footers=True)
 
     @duel.command(brief='Print user dueling history')
@@ -461,7 +470,7 @@ class Dueling(commands.Cog):
         message = discord.utils.escape_mentions(f'dueling history of `{member.display_name}`')
         pages = self._paginate_duels(
             data, message, ctx.guild.id, False)
-        paginator.paginate(self.bot, ctx.channel, pages,
+        await paginator.paginate(self.bot, ctx, pages,
                            wait_time=5 * 60, set_pagenum_footers=True)
 
     @duel.command(brief='Print recent duels')
@@ -469,7 +478,7 @@ class Dueling(commands.Cog):
         data = cf_common.user_db.get_recent_duels()
         pages = self._paginate_duels(
             data, 'list of recent duels', ctx.guild.id, True)
-        paginator.paginate(self.bot, ctx.channel, pages,
+        await paginator.paginate(self.bot, ctx, pages,
                            wait_time=5 * 60, set_pagenum_footers=True)
 
     @duel.command(brief='Print list of ongoing duels')
@@ -496,13 +505,13 @@ class Dueling(commands.Cog):
             raise DuelCogError('There are no ongoing duels.')
 
         pages = [make_page(chunk) for chunk in paginator.chunkify(data, 7)]
-        paginator.paginate(self.bot, ctx.channel, pages,
+        await paginator.paginate(self.bot, ctx, pages,
                            wait_time=5 * 60, set_pagenum_footers=True)
 
     @duel.command(brief="Show duelists")
     async def ranklist(self, ctx):
         """Show the list of duelists with their duel rating."""
-        users = [(ctx.guild.get_member(user_id), rating)
+        users = [(await discord_common.lookup_member(ctx.guild, user_id), rating)
                  for user_id, rating in cf_common.user_db.get_duelists()]
         users = [(member, cf_common.user_db.get_handle(member.id, ctx.guild.id), rating)
                  for member, rating in users
@@ -529,7 +538,7 @@ class Dueling(commands.Cog):
 
         pages = [make_page(chunk, k) for k, chunk in enumerate(
             paginator.chunkify(users, _PER_PAGE))]
-        paginator.paginate(self.bot, ctx.channel, pages,
+        await paginator.paginate(self.bot, ctx, pages,
                            wait_time=5 * 60, set_pagenum_footers=True)
 
     async def invalidate_duel(self, ctx, duelid, challenger_id, challengee_id):
@@ -537,9 +546,7 @@ class Dueling(commands.Cog):
         if rc == 0:
             raise DuelCogError(f'Unable to invalidate duel {duelid}.')
 
-        challenger = ctx.guild.get_member(challenger_id)
-        challengee = ctx.guild.get_member(challengee_id)
-        await ctx.send(f'Duel between {challenger.mention} and {challengee.mention} has been invalidated.')
+        await ctx.send(f'Duel between <@{challenger_id}> and <@{challengee_id}> has been invalidated.')
 
     @duel.command(brief='Invalidate the duel')
     async def invalidate(self, ctx):
@@ -567,8 +574,10 @@ class Dueling(commands.Cog):
         await self.invalidate_duel(ctx, duelid, challenger_id, challengee_id)
 
     @duel.command(brief='Plot rating', usage='[duelist]')
-    async def rating(self, ctx, *members: discord.Member):
+    @discord.app_commands.describe(others="Additional member IDs or mentions, separated by spaces")
+    async def rating(self, ctx, member: discord.Member = None, others: str = ""):
         """Plot duelist's rating."""
+        members = await discord_common.member_list(ctx, member, others)
         members = members or (ctx.author, )
         if len(members) > 5:
             raise DuelCogError(f'Cannot plot more than 5 duelists at once.')
@@ -625,7 +634,7 @@ class Dueling(commands.Cog):
 
         labels = [
             gc.StrWrap('{} ({})'.format(
-                ctx.guild.get_member(duelist).display_name,
+                next(m.display_name for m in members if m.id == duelist),
                 rating_data[-1][1]))
             for duelist, rating_data in plot_data.items()
         ]
@@ -642,5 +651,5 @@ class Dueling(commands.Cog):
         pass
 
 
-def setup(bot):
-    bot.add_cog(Dueling(bot))
+async def setup(bot):
+    await bot.add_cog(Dueling(bot))

@@ -1,6 +1,5 @@
 import functools
 import time
-import traceback
 
 from discord.ext import commands
 
@@ -10,10 +9,10 @@ from tle.util import codeforces_common as cf_common
 
 def timed_command(coro):
     @functools.wraps(coro)
-    async def wrapper(cog, ctx, *args):
+    async def wrapper(cog, ctx, *args, **kwargs):
         await ctx.send('Running...')
         begin = time.time()
-        await coro(cog, ctx, *args)
+        await coro(cog, ctx, *args, **kwargs)
         elapsed = time.time() - begin
         await ctx.send(f'Completed in {elapsed:.2f} seconds')
 
@@ -26,7 +25,7 @@ class CacheControl(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @commands.group(brief='Commands to force reload of cache',
+    @commands.hybrid_group(brief='Commands to force reload of cache',
                     invoke_without_command=True)
     @commands.has_role(constants.TLE_ADMIN)
     async def cache(self, ctx):
@@ -55,7 +54,7 @@ class CacheControl(commands.Cog):
             try:
                 contest_id = int(contest_id)
             except ValueError:
-                return
+                raise commands.BadArgument("Enter a valid contest ID or mode.")
         if contest_id == 'all':
             await ctx.send('This will take a while')
             count = await cf_common.cache2.rating_changes_cache.fetch_all_contests()
@@ -80,10 +79,10 @@ class CacheControl(commands.Cog):
             try:
                 contest_id = int(contest_id)
             except ValueError:
-                return
+                raise commands.BadArgument("Enter a valid contest ID or mode.")
             count = await cf_common.cache2.problemset_cache.update_for_contest(contest_id)
         await ctx.send(f'Done, fetched {count} problems')
 
 
-def setup(bot):
-    bot.add_cog(CacheControl(bot))
+async def setup(bot):
+    await bot.add_cog(CacheControl(bot))

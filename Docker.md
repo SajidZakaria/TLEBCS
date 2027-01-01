@@ -1,61 +1,82 @@
-# How to run the bot inside a docker container
-## Motivation
-Docker is a service that helps in creating isolation in the local environment. For example, if your machine runs on Windows with Python 2, you won't have to worry about running the bot that has been developed on Linux with Python 3.7  or 3.8.
+# BCS bot container
 
-The introduced `Dockerfile` uses `Ubuntu 18.04` and `Python3.8` to run the bot in an isolated environment.
-### Clone the repository
+## Local staging
 
-```console
-foo@bar:~$ git clone https://github.com/cheran-senthil/TLE
+Start Docker Desktop in Linux container mode. From the repository root, run
+the following command in PowerShell or Bash. The first build downloads the
+base image, dependencies and Google's [emulator image](https://github.com/GoogleCloudPlatform/cloud-sdk-docker).
+
+```sh
+docker compose -f compose.staging.yaml up --build --abort-on-container-exit --exit-code-from checks
 ```
 
-### Building docker image
+The command builds the bot with the regular Dockerfile, waits for Firestore,
+runs [integration checks](staging/smoke.py) and the [regression suite](tests/test_migration.py),
+then stops both containers. Look for the `PASS` lines, the test count and
+`OK`. The command returns the exit code of the checks container. Compose
+then interrupts the emulator, which can report exit code 130 on shutdown.
 
+For an interactive shell in a fresh bot container with the emulator running,
+use the following command. Inside the shell run `.venv/bin/python -m staging.smoke`
+to populate the fixtures and exercise the integrations, or
+`.venv/bin/python -m unittest discover -s tests` for the offline tests.
 
-- Navigate to `TLE` and Build the image using the following command:
-```console
-foo@bar:~$ sudo docker build .
+```sh
+docker compose -f compose.staging.yaml run --build --rm --entrypoint bash checks -i
 ```
 
-### Setting up Environment Variables
+Exit the shell and remove the staging containers and network when finished.
+This also resets any emulator state left by an interactive session.
 
-
-- Create a new file `environment` from `environment.template`.
-
-```bash
-cp environment.template environment
+```sh
+docker compose -f compose.staging.yaml down
 ```
 
-Fill in appropriate variables in new "environment" file.
+The stack uses an [internal Docker network](https://docs.docker.com/compose/how-tos/networking/#internal-networks)
+with no published ports. It mounts only the test and staging directories
+read-only. SQLite, logs and [emulated Firestore](https://docs.cloud.google.com/firestore/native/docs/emulator)
+are disposable. The emulator runs at `firestore:8080` inside the stack.
+Setting `FIRESTORE_EMULATOR_HOST` selects the anonymous `demo-bcs-staging`
+project. Leave it unset for normal service-account use. Never mount a
+production environment, database or key into staging.
 
+The bot loads its commands without logging in. The checks render both
+leaderboards using the installed fonts, write XP and VJudge fixtures, then
+correct and retry a contest to verify league scoring and payout deduplication.
+Discord events and upstream API data are simulated. A dedicated Discord
+application and [private test server](https://docs.discord.com/developers/quick-start/getting-started)
+are still needed for gateway login, command sync, real events and permissions.
+Follow the [acceptance checklist](docs/recovery.md#rollout-and-acceptance)
+for those checks separately.
 
-- open the file `environment`.
-```console
-export BOT_TOKEN="XXXXXXXXXXXXXXXXXXXXXXXX.XXXXXX.XXXXXXXXXXXXXXXXXXXXXXXXXXX"
-export LOGGING_COG_CHANNEL_ID="XXXXXXXXXXXXXXXXXX"
-export ALLOW_DUEL_SELF_REGISTER="false"
+## Connected bot
+
+Review [the recovery checklist](docs/recovery.md) before starting a writer.
+Use an isolated application, guild, service account and data directory for
+acceptance testing. Docker Desktop must be running Linux containers.
+
+Build from the reviewed checkout on a machine with Docker.
+
+```sh
+docker build -t bcs-bot:review .
 ```
-- Change the value of `BOT_TOKEN` with the token of the bot you created from [this step](https://github.com/reactiflux/discord-irc/wiki/Creating-a-discord-bot-&-getting-a-token).
 
-- Replace the value of `LOGGING_COG_CHANNEL_ID` with discord [channel id](https://support.discord.com/hc/en-us/articles/206346498-Where-can-I-find-my-User-Server-Message-ID-) that you want to use as a logging channel.
+Create a private `environment` file using `environment.template`.
+Provide a matching Firestore service account and persistent data and log
+directories. The image excludes local credentials, Git metadata, user
+account libraries, databases and logs. The Git history command needs a
+source checkout to report history.
 
-### Running the container
+For the first authorized guild sync on a Linux host, run from the project
+directory with the following mounts. Omit the last argument on later
+starts. One instance must own the writable data directory.
 
-
-- Get the id of the image you just built from `sudo docker images` and run:
-
-```console
-foo@bar:~$ sudo docker run -v ${PWD}:/TLE -it --net host <image_id>
-```
-
-PS: use `-d` flag to run in backgroud. Then to kill backgroud container, Get the id of the container using `sudo docker ps` and run `sudo docker kill <container_id>`
-
-### Debugging/Running Commands inside the container
-
-To Run Commands inside the container
-
-- Get the id of the container you just run using `sudo docker ps` and run:
-
-```console
-foo@bar:~$ sudo docker exec -it <container_id> bash
+```sh
+mkdir -p data logs
+docker run --rm --name bcs-bot \
+  -v "$PWD/environment:/TLE/environment:ro" \
+  -v "$PWD/therealbcs-firebase.json:/TLE/therealbcs-firebase.json:ro" \
+  -v "$PWD/data:/TLE/data" \
+  -v "$PWD/logs:/TLE/logs" \
+  bcs-bot:review --sync-guild-commands
 ```
