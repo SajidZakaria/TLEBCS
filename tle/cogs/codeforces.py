@@ -38,7 +38,7 @@ class Codeforces(commands.Cog):
         if delta is not None and abs(delta) > _GITGUD_MAX_ABS_DELTA_VALUE:
             raise CodeforcesCogError(f'Delta must range from -{_GITGUD_MAX_ABS_DELTA_VALUE} to {_GITGUD_MAX_ABS_DELTA_VALUE}.')
 
-        user_id = ctx.message.author.id
+        user_id = ctx.author.id
         active = cf_common.user_db.check_challenge(user_id)
         if active is not None:
             _, _, name, contest_id, index, _ = active
@@ -60,7 +60,7 @@ class Codeforces(commands.Cog):
         embed.add_field(name='Rating', value=problem.rating)
         await ctx.send(f'Challenge problem for `{handle}`', embed=embed)
 
-    @commands.command(brief='Upsolve a problem')
+    @commands.hybrid_command(brief='Upsolve a problem')
     @cf_common.user_guard(group='gitgud')
     async def upsolve(self, ctx, choice: int = -1):
         """Request an unsolved problem from a contest you participated in
@@ -68,7 +68,7 @@ class Codeforces(commands.Cog):
         points |   2  |   3  |   5  |  8  |  12  |  17  |  23
         """
         await self._validate_gitgud_status(ctx,delta=None)
-        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author),))
+        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author.id),))
         user = cf_common.user_db.fetch_cf_user(handle)
         rating = round(user.effective_rating, -2)
         resp = await cf.user.rating(handle=handle)
@@ -95,11 +95,13 @@ class Codeforces(commands.Cog):
             embed = discord_common.cf_color_embed(title=title, description=msg)
             await ctx.send(embed=embed)
 
-    @commands.command(brief='Recommend a problem',
+    @commands.hybrid_command(brief='Recommend a problem',
                       usage='[+tag..] [~tag..] [rating]')
     @cf_common.user_guard(group='gitgud')
-    async def gimme(self, ctx, *args):
-        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author),))
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def gimme(self, ctx, args: str = ""):
+        args = discord_common.split_options(args)
+        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author.id),))
         rating = round(cf_common.user_db.fetch_cf_user(handle).effective_rating, -2)
         tags = cf_common.parse_tags(args, prefix='+')
         bantags = cf_common.parse_tags(args, prefix='~')
@@ -132,16 +134,18 @@ class Codeforces(commands.Cog):
             embed.add_field(name='Matched tags', value=tagslist)
         await ctx.send(f'Recommended problem for `{handle}`', embed=embed)
 
-    @commands.command(brief='List solved problems',
+    @commands.hybrid_command(brief='List solved problems',
                       usage='[handles] [+hardest] [+practice] [+contest] [+virtual] [+outof] [+team] [+tag..] [~tag..] [r>=rating] [r<=rating] [d>=[[dd]mm]yyyy] [d<[[dd]mm]yyyy] [c+marker..] [i+index..]')
-    async def stalk(self, ctx, *args):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def stalk(self, ctx, args: str = ""):
         """Print problems solved by user sorted by time (default) or rating.
         All submission types are included by default (practice, contest, etc.)
         """
+        args = discord_common.split_options(args)
         (hardest,), args = cf_common.filter_flags(args, ['+hardest'])
         filt = cf_common.SubFilter(False)
         args = filt.parse(args)
-        handles = args or ('!' + str(ctx.author),)
+        handles = args or ('!' + str(ctx.author.id),)
         handles = await cf_common.resolve_handles(ctx, self.converter, handles)
         submissions = [await cf.user.status(handle=handle) for handle in handles]
         submissions = [sub for subs in submissions for sub in subs]
@@ -169,19 +173,21 @@ class Codeforces(commands.Cog):
             return title, embed
 
         pages = [make_page(chunk) for chunk in paginator.chunkify(submissions[:100], 10)]
-        paginator.paginate(self.bot, ctx.channel, pages, wait_time=5 * 60, set_pagenum_footers=True)
+        await paginator.paginate(self.bot, ctx, pages, wait_time=5 * 60, set_pagenum_footers=True)
 
-    @commands.command(brief='Create a mashup', usage='[handles] [+tag..] [~tag..]')
-    async def mashup(self, ctx, *args):
+    @commands.hybrid_command(brief='Create a mashup', usage='[handles] [+tag..] [~tag..]')
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def mashup(self, ctx, args: str = ""):
         """Create a mashup contest using problems within +-100 of average rating of handles provided.
         Add tags with "+" before them.
         Ban tags with "~" before them.
         """
+        args = discord_common.split_options(args)
         handles = [arg for arg in args if arg[0] not in '+~']
         tags = cf_common.parse_tags(args, prefix='+')
         bantags = cf_common.parse_tags(args, prefix='~')
 
-        handles = handles or ('!' + str(ctx.author),)
+        handles = handles or ('!' + str(ctx.author.id),)
         handles = await cf_common.resolve_handles(ctx, self.converter, handles)
         resp = [await cf.user.status(handle=handle) for handle in handles]
         submissions = [sub for user in resp for sub in user]
@@ -216,7 +222,7 @@ class Codeforces(commands.Cog):
         embed = discord_common.cf_color_embed(description=msg)
         await ctx.send(f'Mashup contest for `{str_handles}`', embed=embed)
 
-    @commands.command(brief='Challenge')
+    @commands.hybrid_command(brief='Challenge')
     @cf_common.user_guard(group='gitgud')
     async def gitgud(self, ctx, delta: int = 0):
         """Request a problem for gitgud points.
@@ -224,12 +230,12 @@ class Codeforces(commands.Cog):
         points |   2  |   3  |   5  |  8  |  12  |  17  |  23
         """
         await self._validate_gitgud_status(ctx, delta)
-        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author),))
+        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author.id),))
         user = cf_common.user_db.fetch_cf_user(handle)
         rating = round(user.effective_rating, -2)
         submissions = await cf.user.status(handle=handle)
         solved = {sub.problem.name for sub in submissions}
-        noguds = cf_common.user_db.get_noguds(ctx.message.author.id)
+        noguds = cf_common.user_db.get_noguds(ctx.author.id)
 
         problems = [prob for prob in cf_common.cache2.problem_cache.problems
                     if (prob.rating == rating + delta and
@@ -250,7 +256,7 @@ class Codeforces(commands.Cog):
         choice = max(random.randrange(len(problems)) for _ in range(2))
         await self._gitgud(ctx, handle, problems[choice], delta)
 
-    @commands.command(brief='Print user gitgud history')
+    @commands.hybrid_command(brief='Print user gitgud history')
     async def gitlog(self, ctx, member: discord.Member = None):
         """Displays the list of gitgud problems issued to the specified member, excluding those noguded by admins.
         If the challenge was completed, time of completion and amount of points gained will also be displayed.
@@ -277,13 +283,13 @@ class Codeforces(commands.Cog):
             raise CodeforcesCogError(f'{member.mention} has no gitgud history.')
 
         pages = [make_page(chunk) for chunk in paginator.chunkify(data, 7)]
-        paginator.paginate(self.bot, ctx.channel, pages, wait_time=5 * 60, set_pagenum_footers=True)
+        await paginator.paginate(self.bot, ctx, pages, wait_time=5 * 60, set_pagenum_footers=True)
 
-    @commands.command(brief='Report challenge completion')
+    @commands.hybrid_command(brief='Report challenge completion')
     @cf_common.user_guard(group='gitgud')
     async def gotgud(self, ctx):
-        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author),))
-        user_id = ctx.message.author.id
+        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author.id),))
+        user_id = ctx.author.id
         active = cf_common.user_db.check_challenge(user_id)
         if not active:
             raise CodeforcesCogError(f'You do not have an active challenge')
@@ -304,11 +310,11 @@ class Codeforces(commands.Cog):
         else:
             await ctx.send('You have already claimed your points')
 
-    @commands.command(brief='Skip challenge')
+    @commands.hybrid_command(brief='Skip challenge')
     @cf_common.user_guard(group='gitgud')
     async def nogud(self, ctx):
-        await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author),))
-        user_id = ctx.message.author.id
+        await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author.id),))
+        user_id = ctx.author.id
         active = cf_common.user_db.check_challenge(user_id)
         if not active:
             raise CodeforcesCogError(f'You do not have an active challenge')
@@ -322,7 +328,7 @@ class Codeforces(commands.Cog):
         cf_common.user_db.skip_challenge(user_id, challenge_id, Gitgud.NOGUD)
         await ctx.send(f'Challenge skipped.')
 
-    @commands.command(brief='Force skip a challenge')
+    @commands.hybrid_command(brief='Force skip a challenge')
     @cf_common.user_guard(group='gitgud')
     @commands.has_any_role(constants.TLE_ADMIN, constants.TLE_MODERATOR)
     async def _nogud(self, ctx, member: discord.Member):
@@ -333,12 +339,14 @@ class Codeforces(commands.Cog):
         else:
             await ctx.send(f'Failed to force challenge skip.')
 
-    @commands.command(brief='Recommend a contest', usage='[handles...] [+pattern...]')
-    async def vc(self, ctx, *args: str):
+    @commands.hybrid_command(brief='Recommend a contest', usage='[handles...] [+pattern...]')
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def vc(self, ctx, args: str = ""):
         """Recommends a contest based on Codeforces rating of the handle provided.
-        e.g ;vc mblazev c1729 +global +hello +goodbye +avito"""
+        e.g /vc mblazev c1729 +global +hello +goodbye +avito"""
+        args = discord_common.split_options(args)
         markers = [x for x in args if x[0] == '+']
-        handles = [x for x in args if x[0] != '+'] or ('!' + str(ctx.author),)
+        handles = [x for x in args if x[0] != '+'] or ('!' + str(ctx.author.id),)
         handles = await cf_common.resolve_handles(ctx, self.converter, handles, maxcnt=25)
         info = await cf.user.info(handles=handles)
         contests = cf_common.cache2.contest_cache.get_contests_in_phase('FINISHED')
@@ -376,13 +384,15 @@ class Codeforces(commands.Cog):
             return message, embed
 
         pages = [make_page(chunk) for chunk in paginator.chunkify(contests, 5)]
-        paginator.paginate(self.bot, ctx.channel, pages, wait_time=5 * 60, set_pagenum_footers=True)
+        await paginator.paginate(self.bot, ctx, pages, wait_time=5 * 60, set_pagenum_footers=True)
 
-    @commands.command(brief="Display unsolved rounds closest to completion", usage='[keywords]')
-    async def fullsolve(self, ctx, *args: str):
+    @commands.hybrid_command(brief="Display unsolved rounds closest to completion", usage='[keywords]')
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def fullsolve(self, ctx, args: str = ""):
         """Displays a list of contests, sorted by number of unsolved problems.
-        Contest names matching any of the provided tags will be considered. e.g ;fullsolve +edu"""
-        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author),))
+        Contest names matching any of the provided tags will be considered. e.g /fullsolve +edu"""
+        args = discord_common.split_options(args)
+        handle, = await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author.id),))
         tags = [x for x in args if x[0] == '+']
 
         problem_to_contests = cf_common.cache2.problemset_cache.problem_to_contests
@@ -428,7 +438,7 @@ class Codeforces(commands.Cog):
             return message, embed
 
         pages = [make_page(chunk) for chunk in paginator.chunkify(contest_unsolved_pairs, 10)]
-        paginator.paginate(self.bot, ctx.channel, pages, wait_time=5 * 60, set_pagenum_footers=True)
+        await paginator.paginate(self.bot, ctx, pages, wait_time=5 * 60, set_pagenum_footers=True)
 
     @staticmethod
     def getEloWinProbability(ra: float, rb: float) -> float:
@@ -449,14 +459,16 @@ class Codeforces(commands.Cog):
                 right = r
         return round((left + right) / 2)
 
-    @commands.command(brief='Calculate team rating', usage='[handles] [+peak]')
-    async def teamrate(self, ctx, *args: str):
+    @commands.hybrid_command(brief='Calculate team rating', usage='[handles] [+peak]')
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def teamrate(self, ctx, args: str = ""):
         """Provides the combined rating of the entire team.
         If +server is provided as the only handle, will display the rating of the entire server.
-        Supports multipliers. e.g: ;teamrate gamegame*1000"""
+        Supports multipliers. e.g: /teamrate gamegame*1000"""
 
+        args = discord_common.split_options(args)
         (is_entire_server, peak), handles = cf_common.filter_flags(args, ['+server', '+peak'])
-        handles = handles or ('!' + str(ctx.author),)
+        handles = handles or ('!' + str(ctx.author.id),)
 
         def rating(user):
             return user.maxRating if peak else user.rating
@@ -514,5 +526,5 @@ class Codeforces(commands.Cog):
         pass
 
 
-def setup(bot):
-    bot.add_cog(Codeforces(bot))
+async def setup(bot):
+    await bot.add_cog(Codeforces(bot))

@@ -1,5 +1,6 @@
 import logging
 import os
+import shutil
 import urllib.request
 
 from zipfile import ZipFile
@@ -31,4 +32,8 @@ def _download(font_path):
 def maybe_download():
     for font_path in FONTS:
         if not os.path.isfile(font_path):
-            _download(font_path)
+            system_font = os.path.join("/usr/share/fonts/opentype/noto", os.path.basename(font_path))
+            if os.path.isfile(system_font):
+                shutil.copyfile(system_font, font_path)
+            else:
+                _download(font_path)

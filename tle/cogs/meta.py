@@ -1,6 +1,5 @@
 import os
 import subprocess
-import sys
 import time
 import textwrap
 
@@ -48,7 +47,26 @@ class Meta(commands.Cog):
         self.bot = bot
         self.start_time = time.time()
 
-    @commands.group(brief='Bot control', invoke_without_command=True)
+    @commands.hybrid_command(brief="List commands or show details for a command or group")
+    async def help(self, ctx, command: str = ""):
+        target = self.bot.get_command(command.strip().lstrip("/")) if command else self.bot
+        if not target:
+            raise commands.BadArgument("Unknown command. Try /help.")
+        if isinstance(target, commands.GroupMixin):
+            names = sorted("/" + c.qualified_name for c in target.commands)
+            text = "Choose a command or group with /help command.\n" + ", ".join(names)
+        else:
+            params = " ".join(p.name if p.required else f"[{p.name}]"
+                              for p in target.app_command.parameters)
+            text = f"/{target.qualified_name} {params}\n{target.help or target.brief or ''}"
+            if target.usage:
+                text += f"\nUsage: {target.usage}"
+            if target.aliases:
+                text += "\nAliases: " + ", ".join(target.aliases)
+            text += "\nFor lists, separate entries with spaces and quote multi-word entries."
+        await ctx.send(text[:2000], ephemeral=True)
+
+    @commands.hybrid_group(brief='Bot control', invoke_without_command=True)
     async def meta(self, ctx):
         """Command the bot or get information about the bot."""
         await ctx.send_help(ctx.command)
@@ -79,7 +97,7 @@ class Meta(commands.Cog):
         await message.edit(content=f'REST API latency: {int(duration)}ms\n'
                                    f'Gateway API latency: {int(self.bot.latency * 1000)}ms')
 
-    @commands.command(brief='Show the BCS privacy policy')
+    @commands.hybrid_command(brief='Show the BCS privacy policy')
     async def privacy(self, ctx):
         """Replies with a link to the BCS privacy policy."""
         await ctx.send('BCS privacy policy: <https://therealbcs.com/privacy>\n'
@@ -100,10 +118,10 @@ class Meta(commands.Cog):
     @commands.has_role(constants.TLE_ADMIN)
     async def guilds(self, ctx):
         "Replies with info on the bot's guilds"
-        msg = [f'Guild ID: {guild.id} | Name: {guild.name} | Owner: {guild.owner.id} | Icon: {guild.icon_url}'
+        msg = [f'Guild ID: {guild.id} | Name: {guild.name} | Owner: {guild.owner_id} | Icon: {guild.icon}'
                 for guild in self.bot.guilds]
         await ctx.send('```' + '\n'.join(msg) + '```')
 
 
-def setup(bot):
-    bot.add_cog(Meta(bot))
+async def setup(bot):
+    await bot.add_cog(Meta(bot))

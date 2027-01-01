@@ -29,6 +29,7 @@ event_sys = events.EventSystem()
 _contest_id_to_writers_map = None
 
 _initialize_done = False
+_caches_started = False
 
 active_groups = defaultdict(set)
 
@@ -54,7 +55,6 @@ async def initialize(nodb):
 
     cache_db = db.CacheDbConn(constants.CACHE_DB_FILE_PATH)
     cache2 = cache_system2.CacheSystem(cache_db)
-    await cache2.run()
 
     try:
         with open(constants.CONTEST_WRITERS_JSON_FILE_PATH) as f:
@@ -67,6 +67,14 @@ async def initialize(nodb):
     _initialize_done = True
 
 
+async def start_caches():
+    global _caches_started
+    if _caches_started:
+        return
+    _caches_started = True
+    await cache2.run()
+
+
 # algmyr's guard idea:
 def user_guard(*, group, get_exception=None):
     active = active_groups[group]
@@ -74,12 +82,12 @@ def user_guard(*, group, get_exception=None):
     def guard(fun):
         @functools.wraps(fun)
         async def f(self, ctx, *args, **kwargs):
-            user = ctx.message.author.id
+            user = ctx.author.id
             if user in active:
                 logger.info(f'{user} repeatedly calls {group} group')
                 if get_exception is not None:
                     raise get_exception()
-                return
+                raise commands.UserInputError('You already have a request in progress.')
             active.add(user)
             try:
                 await fun(self, ctx, *args, **kwargs)
@@ -236,7 +244,8 @@ async def resolve_handles(ctx, converter, handles, *, mincnt=1, maxcnt=5, defaul
                 member_identifier = member_identifier[:-2]
 
             try:
-                member = await converter.convert(ctx, member_identifier)
+                member = (ctx.author if member_identifier == str(ctx.author.id)
+                          else await converter.convert(ctx, member_identifier))
             except commands.errors.CommandError:
                 raise FindMemberFailedError(member_identifier)
             handle = user_db.get_handle(member.id, ctx.guild.id)

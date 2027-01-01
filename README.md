@@ -13,83 +13,27 @@ The features of the bot are split into a number of cogs, each handling their own
 - **Graphs** Plots various data gathered from Codeforces, e.g. rating distributions and user problem statistics.
 - **Handles** Gets or sets information about a specific user's Codeforces handle, or shows a list of Codeforces handles.
 
-### CSES cog
+### BCS commands
 
-- **CSES** Commands related to the [CSES problemset](https://cses.fi/problemset/), such as showing leaderboards.
-
-### Other cogs
-
-- **Starboard** Commands related to the starboard, which adds messages to a specific channel when enough users react with a ⭐️.
-- **CacheControl** Commands related to data caching.
+Use `/help` for the command list and `/help command:handle` for a group.
+Use Discord's slash picker for typed users, roles and numbers. Enter lists in
+a single option separated by spaces. Quote multi-word countries or tags.
+Use `others` for additional member IDs or mentions and `additional` for
+extra reminder times in minutes.
 
 ## Installation
-> If you want to run the bot inside a docker container follow these [instructions](/Docker.md)
 
-Clone the repository
+For a local run with synthetic data and no credentials, use
+[Docker staging](Docker.md#local-staging).
 
-```bash
-git clone https://github.com/cheran-senthil/TLE
-```
-
-### Dependencies
-
-Now all dependencies need to be installed. TLE uses [Poetry](https://poetry.eustace.io/) to manage its python dependencies. After installing Poetry navigate to the root of the repo and run
-
-```bash
-poetry install
-```
-
-> :warning: **TLE requires Python 3.7 or later!**
-
-If you are using Ubuntu with older versions of python, then do the following:
-
-```bash
-apt-get install python3.7-venv libpython3.7-dev
-python3.7 -m pip install poetry
-python3.7 -m poetry install
-```
-
----
-
-#### Library dependencies
-
-TLE also depends on cairo and pango for graphics and text rendering, which you need to install. For Ubuntu, the relevant packages can be installed with:
-
-```bash
-apt-get install libcairo2-dev libgirepository1.0-dev libpango1.0-dev pkg-config python3-dev gir1.2-pango-1.0
-```
-
-Additionally TLE uses pillow for graphics, which requires the following packages:
-
-```bash
-apt-get install libjpeg-dev zlib1g-dev
-```
-
-### Final steps
-
-You will need to setup a bot on your server before continuing, follow the directions [here](https://github.com/reactiflux/discord-irc/wiki/Creating-a-discord-bot-&-getting-a-token). Following this, you should have your bot appearing in your server and you should have the Discord bot token. Finally, go to the `Bot` settings in your App's Developer Portal (in the same page where you copied your Bot Token) and enable the `Server Members Intent`.
-
-Create a new file `environment`.
-
-```bash
-cp environment.template environment
-```
-
-Fill in appropriate variables in new "environment" file.
-
-#### Environment Variables
-
-- **BOT_TOKEN**: the Discord Bot Token for your bot.
-- **LOGGING_COG_CHANNEL_ID**: the [Discord Channel ID](https://support.discord.com/hc/en-us/articles/206346498-Where-can-I-find-my-User-Server-Message-ID-) of a Discord Channel where you want error messages sent to.
-- **ALLOW_DUEL_SELF_REGISTER**: boolean value indicating if self registration for duels is enabled.
-- **TLE_ADMIN**: the name of the role that can run admin commands of the bot. If this is not set, the role name will default to "Admin".
-- **TLE_MODERATOR**: the name of the role that can run moderator commands of the bot. If this is not set, the role name will default to "Moderator".
-
-To start TLE just run:
-
-```bash
-./run.sh
-```
+Read the [recovery and rollout checklist](docs/recovery.md) before connecting.
+Use a dedicated bot application, Python 3.11 or 3.12 and Poetry 2.2.1.
+The [container](Docker.md) includes native Cairo, Pango and font dependencies.
+On Debian, install the system packages listed in the Dockerfile plus Python
+development headers, then run `poetry install --no-root`. Copy
+`environment.template` to `environment`, configure the guild and mount a
+matching Firestore credential. Register this guild's commands once with
+`bash run.sh --sync-guild-commands`. Use `bash run.sh` for subsequent starts.
 
 ### Notes
 
@@ -107,13 +51,7 @@ To start TLE just run:
   - Grandmaster
   - International Grandmaster
   - Legendary Grandmaster
-- One of the bot's commands require problemsets to be cached. Run `;cache problemsets all` at the very first time the bot is used. The command may take around 10 minutes to run.
-
-## Usage
-
-In order to run bot commands you can either ping the bot at the beginning of the command or prefix the command with a semicolon (;), e.g. `;handle pretty`.
-
-In order to find available commands, you can run `;help` which will bring a list of commands/groups of commands which are available. To get more details about a specific command you can type `;help <command-name>`.
+- One of the bot's commands require problemsets to be cached. Run `/cache problemsets contest_id:all` at the very first time the bot is used. The command may take around 10 minutes to run.
 
 ## Contributing
 

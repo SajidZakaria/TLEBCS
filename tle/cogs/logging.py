@@ -23,11 +23,7 @@ class Logging(commands.Cog, logging.Handler):
     @discord_common.once
     async def on_ready(self):
         self.task = asyncio.create_task(self._log_task())
-        width = 79
-        stars, msg = f'{"*" * width}', f'***{"Bot running":^{width - 6}}***'
-        self.logger.log(level=100, msg=stars)
-        self.logger.log(level=100, msg=msg)
-        self.logger.log(level=100, msg=stars)
+        self.logger.info("Discord error relay ready")
 
     async def _log_task(self):
         while True:
@@ -39,35 +35,30 @@ class Logging(commands.Cog, logging.Handler):
                 self.logger.warning('Logging channel not available, disabling Discord log handler.')
                 break
             try:
-                msg = self.format(record)
-                # Not all errors will have message_contents or jump urls.
-                try:
-                    await channel.send(
-                        'Original Command: {}\nJump Url: {}'.format(
-                            record.message_content, record.jump_url))
-                except AttributeError:
-                    pass
-                discord_msg_char_limit = 2000
-                char_limit = discord_msg_char_limit - 2 * len('```')
-                too_long = len(msg) > char_limit
-                msg = msg[:char_limit]
-                await channel.send('```{}```'.format(msg))
-                if too_long:
-                    await channel.send('`Check logs for full stack trace`')
-            except:
-                self.handleError(record)
+                # Never forward tracebacks, request URLs, payloads or option values.
+                command = getattr(record, "command_name", "")
+                await channel.send(f"{record.levelname} {record.name} {command}")
+            except Exception:
+                root_logger.removeHandler(self)
+                self.logger.warning("Discord error relay unavailable")
+                break
 
     # logging.Handler overrides below.
 
     def emit(self, record):
         self.queue.put_nowait(record)
 
+    def cog_unload(self):
+        root_logger.removeHandler(self)
+        self.close()
+
     def close(self):
-        if self.task:
+        if self.task and not self.task.done():
             self.task.cancel()
+        super().close()
 
 
-def setup(bot):
+async def setup(bot):
     logging_cog_channel_id = os.environ.get('LOGGING_COG_CHANNEL_ID')
     if logging_cog_channel_id is None:
         logger.info('Skipping installation of logging cog as logging channel is not provided.')
@@ -78,4 +69,4 @@ def setup(bot):
     logging_cog.setFormatter(logging.Formatter(fmt='{asctime}:{levelname}:{name}:{message}',
                                                style='{', datefmt='%d-%m-%Y %H:%M:%S'))
     root_logger.addHandler(logging_cog)
-    bot.add_cog(logging_cog)
+    await bot.add_cog(logging_cog)

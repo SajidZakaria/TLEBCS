@@ -103,7 +103,7 @@ async def _send_reminder_at(channel, role, contests, before_secs, send_time,
     
     nl = '\n'
     text = f"in {before_str}\n{nl.join([contest.name for contest in contests])}\n{role.mention}\n"
-    await channel.send(text, embed=embed)
+    await channel.send(text, embed=embed, allowed_mentions=discord.AllowedMentions(roles=[role]))
 
 _WEBSITE_ALLOWED_PATTERNS = defaultdict(list)
 _WEBSITE_ALLOWED_PATTERNS['codeforces.com'] = ['']
@@ -196,7 +196,13 @@ class Reminders(commands.Cog):
 
     async def _update_task(self):
         self.logger.info(f'Updating reminder tasks.')
-        self._generate_contest_cache()
+        try:
+            await asyncio.to_thread(self._generate_contest_cache)
+        except Exception as error:
+            self.logger.warning("Contest refresh failed (%s)", type(error).__name__)
+            await asyncio.sleep(_CONTEST_REFRESH_PERIOD)
+            asyncio.create_task(self._update_task())
+            return
         contest_cache = self.contest_cache
         current_time = dt.datetime.utcnow()
 
@@ -311,9 +317,9 @@ class Reminders(commands.Cog):
             return
         pages = self._make_contest_pages(
             contests, title, self.guild_map[ctx.guild.id].localtimezone)
-        paginator.paginate(
+        await paginator.paginate(
             self.bot,
-            ctx.channel,
+            ctx,
             pages,
             wait_time=_CONTEST_PAGINATE_WAIT_TIME,
             set_pagenum_footers=True
@@ -337,20 +343,22 @@ class Reminders(commands.Cog):
         with out_path.open(mode='wb') as out_file:
             pickle.dump(self.guild_map, out_file)
 
-    @commands.group(brief='Commands for contest reminders',
+    @commands.hybrid_group(brief='Commands for contest reminders',
                     invoke_without_command=True)
     async def remind(self, ctx):
         await ctx.send_help(ctx.command)
 
     @remind.command(brief='Set reminder settings')
     @commands.has_any_role('Admin', constants.REMIND_MODERATOR_ROLE)
-    async def here(self, ctx, role: discord.Role, *before: int):
+    @discord.app_commands.describe(additional="Extra reminder times in minutes, separated by spaces")
+    async def here(self, ctx, role: discord.Role, minutes: int, additional: str = ""):
         """Sets reminder channel to current channel,
         role to the given role, and reminder
         times to the given values in minutes.
 
-        e.g t;remind here @Subscriber 10 60 180
+        e.g /remind here @Subscriber 10 60 180
         """
+        before = discord_common.reminder_times(minutes, additional)
         if not role.mentionable:
             raise RemindersCogError(
                 'The role for reminders must be mentionable')
@@ -423,7 +431,7 @@ class Reminders(commands.Cog):
     @remind.command(brief='Subscribe to contest reminders')
     async def on(self, ctx):
         """Subscribes you to contest reminders.
-        Use 't;remind settings' to see the current settings.
+        Use '/remind settings' to see the current settings.
         """
         role = self._get_remind_role(ctx.guild)
         if role in ctx.author.roles:
@@ -475,9 +483,10 @@ class Reminders(commands.Cog):
 
     @remind.command(brief='Start contest reminders from websites.')
     @commands.has_any_role('Admin', constants.REMIND_MODERATOR_ROLE)
-    async def subscribe(self, ctx, *websites: str):
+    async def subscribe(self, ctx, websites: str = ""):
         """Start contest reminders from websites."""
 
+        websites = discord_common.split_options(websites)
         if all(website not in _SUPPORTED_WEBSITES for website in websites):
             supported_websites = ", ".join(_SUPPORTED_WEBSITES)
             embed = discord_common.embed_alert(
@@ -500,9 +509,10 @@ class Reminders(commands.Cog):
 
     @remind.command(brief='Stop contest reminders from websites.')
     @commands.has_any_role('Admin', constants.REMIND_MODERATOR_ROLE)
-    async def unsubscribe(self, ctx, *websites: str):
+    async def unsubscribe(self, ctx, websites: str = ""):
         """Stop contest reminders from websites."""
 
+        websites = discord_common.split_options(websites)
         if all(website not in _SUPPORTED_WEBSITES for website in websites):
             supported_websites = ", ".join(_SUPPORTED_WEBSITES)
             embed = discord_common.embed_alert(
@@ -530,7 +540,7 @@ class Reminders(commands.Cog):
         await ctx.send(
             embed=discord_common.embed_success('Reminder settings cleared'))
 
-    @commands.command(brief='Set the server\'s timezone',
+    @commands.hybrid_command(brief='Set the server\'s timezone',
                       usage=' <timezone>')
     @commands.has_any_role('Admin', constants.REMIND_MODERATOR_ROLE)
     async def settz(self, ctx, timezone: str):
@@ -547,7 +557,7 @@ class Reminders(commands.Cog):
         await ctx.send(embed=discord_common.embed_success(
             f'Succesfully set the server timezone to {timezone}'))
 
-    @commands.group(brief='Commands for listing contests',
+    @commands.hybrid_group(brief='Commands for listing contests',
                     invoke_without_command=True)
     async def clist(self, ctx):
         await ctx.send_help(ctx.command)
@@ -585,5 +595,5 @@ class Reminders(commands.Cog):
         pass
 
 
-def setup(bot):
-    bot.add_cog(Reminders(bot))
+async def setup(bot):
+    await bot.add_cog(Reminders(bot))

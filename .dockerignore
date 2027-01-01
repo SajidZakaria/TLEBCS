@@ -1,0 +1,10 @@
+*
+!poetry.lock
+!pyproject.toml
+!run.sh
+!tle/
+!tle/**
+!extra/
+!extra/fonts.conf
+**/__pycache__/
+**/*.pyc

@@ -62,6 +62,7 @@ class Contests(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+        self.warned_vcs = set()
         self.member_converter = commands.MemberConverter()
         self.role_converter = commands.RoleConverter()
 
@@ -207,18 +208,20 @@ class Contests(commands.Cog):
             embed.add_field(name='Tick tock', value=msg, inline=False)
         return embed
 
-    @commands.command(brief='Show ranklist for given handles and/or server members')
-    async def ranklist(self, ctx, contest_id: int, *args: str):
+    @commands.hybrid_command(brief='Show ranklist for given handles and/or server members')
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def ranklist(self, ctx, contest_id: int, args: str = ""):
         """
         Shows ranklist for the contest with given contest id. If handles contains
         '+server', all server members are included. No handles defaults to '+server'.
         Use '+official' for only showing rated participants for the round
         """
+        args = discord_common.split_options(args)
         (show_official,), handles = cf_common.filter_flags(args, ['+official'])
         handles = await cf_common.resolve_handles(ctx, self.member_converter, handles, maxcnt=None,
                                                   default_to_all_server=True)
         contest = cf_common.cache2.contest_cache.get_contest(contest_id)
-        wait_msg = await ctx.channel.send('Generating ranklist, please wait...')
+        wait_msg = await ctx.send('Generating ranklist, please wait...')
         ranklist = None
         try:
             ranklist = cf_common.cache2.ranklist_cache.get_ranklist(contest, show_official)
@@ -229,7 +232,7 @@ class Contests(commands.Cog):
                                                                                show_unofficial=not show_official)
 
         await wait_msg.delete()
-        await ctx.channel.send(embed=self._make_contest_embed_for_ranklist(ranklist))
+        await ctx.send(embed=self._make_contest_embed_for_ranklist(ranklist))
         await self._show_ranklist(channel=ctx.channel, contest_id=contest_id, handles=handles, ranklist=ranklist)
 
     async def _show_ranklist(self, channel, contest_id: int, handles: [str], ranklist, vc: bool = False, delete_after: float = None):
@@ -264,10 +267,12 @@ class Contests(commands.Cog):
 
         problem_indices = [problem.index for problem in ranklist.problems]
         pages = self._make_standings_pages(contest, problem_indices, handle_standings, deltas)
-        paginator.paginate(self.bot, channel, pages, wait_time=_STANDINGS_PAGINATE_WAIT_TIME, delete_after=delete_after)
+        await paginator.paginate(self.bot, channel, pages, wait_time=_STANDINGS_PAGINATE_WAIT_TIME, delete_after=delete_after)
 
-    @commands.command(brief='Start a rated vc.', usage='<contest_id> <@user1 @user2 ...>')
-    async def ratedvc(self, ctx, contest_id: int, *members: discord.Member):
+    @commands.hybrid_command(brief='Start a rated vc.', usage='<contest_id> <@user1 @user2 ...>')
+    @discord.app_commands.describe(others="Additional member IDs or mentions, separated by spaces")
+    async def ratedvc(self, ctx, contest_id: int, member: discord.Member, others: str = ""):
+        members = await discord_common.member_list(ctx, member, others)
         ratedvc_channel_id = cf_common.user_db.get_rated_vc_channel(ctx.guild.id)
         if not ratedvc_channel_id or ctx.channel.id != ratedvc_channel_id:
             raise ContestCogError('You must use this command in ratedvc channel.')
@@ -285,7 +290,7 @@ class Contests(commands.Cog):
         this_vc_member_ids = {str(member.id) for member in members}
         intersection = this_vc_member_ids & ongoing_vc_member_ids
         if intersection:
-            busy_members = ", ".join([ctx.guild.get_member(int(member_id)).mention for member_id in intersection])
+            busy_members = ", ".join([f"<@{member_id}>" for member_id in intersection])
             error = f'{busy_members} are registered in ongoing ratedvcs.'
             raise ContestCogError(error)
 
@@ -297,6 +302,7 @@ class Contests(commands.Cog):
         finish_time = start_time + contest.durationSeconds + _RATED_VC_EXTRA_TIME
         cf_common.user_db.create_rated_vc(contest_id, start_time, finish_time, ctx.guild.id, [member.id for member in members])
         title = f'Starting {contest.name} for:'
+        await ctx.send("Codeforces may omit virtual rows. If so, automatic scoring will pause for review.")
         msg = "\n".join(f'[{discord.utils.escape_markdown(handle)}]({cf.PROFILE_BASE_URL}{handle})' for handle in handles)
         embed = discord_common.cf_color_embed(title=title, description=msg, url=contest.url)
         await ctx.send(embed=embed)
@@ -305,13 +311,13 @@ class Contests(commands.Cog):
         await ctx.send(embed=embed)
 
     @staticmethod
-    def _make_vc_rating_changes_embed(guild, contest_id, change_by_handle):
+    async def _make_vc_rating_changes_embed(guild, contest_id, change_by_handle):
         """Make an embed containing a list of rank changes and rating changes for ratedvc participants.
         """
         contest = cf_common.cache2.contest_cache.get_contest(contest_id)
         user_id_handle_pairs = cf_common.user_db.get_handles_for_guild(guild.id)
-        member_handle_pairs = [(guild.get_member(int(user_id)), handle)
-                               for user_id, handle in user_id_handle_pairs]
+        member_handle_pairs = [(await discord_common.lookup_member(guild, user_id), handle)
+                               for user_id, handle in user_id_handle_pairs if handle in change_by_handle]
         member_change_pairs = [(member, change_by_handle[handle])
                                for member, handle in member_handle_pairs
                                if member is not None and handle in change_by_handle]
@@ -357,15 +363,29 @@ class Contests(commands.Cog):
 
     async def _watch_rated_vc(self, vc_id: int):
         vc = cf_common.user_db.get_rated_vc(vc_id)
+        member_ids = cf_common.user_db.get_rated_vc_user_ids(vc_id)
+        if not member_ids:
+            cf_common.user_db.finish_rated_vc(vc_id)
+            self.warned_vcs.discard(vc_id)
+            return
         channel_id = cf_common.user_db.get_rated_vc_channel(vc.guild_id)
         if channel_id is None:
             raise ContestCogError('No Rated VC channel')
         channel = self.bot.get_channel(int(channel_id))
-        member_ids = cf_common.user_db.get_rated_vc_user_ids(vc_id)
+        if channel is None:
+            raise ContestCogError('Rated VC channel unavailable')
         handles = [cf_common.user_db.get_handle(member_id, channel.guild.id) for member_id in member_ids]
         handle_to_member_id = {handle : member_id for handle, member_id in zip(handles, member_ids)}
         now = time.time()
         ranklist = await cf_common.cache2.ranklist_cache.generate_vc_ranklist(vc.contest_id, handle_to_member_id)
+
+        # Missing virtual rows are not evidence of non-participation.
+        if not handles or any(ranklist.delta_by_handle.get(h) is None for h in handles):
+            if now >= vc.finish_time and vc_id not in self.warned_vcs:
+                await channel.send(f"Rated VC {vc_id} is missing virtual standings. "
+                                   "Ratings and registrations are unchanged. Retrying automatically.")
+                self.warned_vcs.add(vc_id)
+            return
 
         async def has_running_subs(handle):
             return [sub for sub in await cf.user.status(handle=handle)
@@ -382,19 +402,20 @@ class Contests(commands.Cog):
             await channel.send(embed=self._make_contest_embed_for_vc_ranklist(ranklist, vc.start_time, vc.finish_time), delete_after=_WATCHING_RATED_VC_WAIT_TIME)
             await self._show_ranklist(channel, vc.contest_id, handles, ranklist=ranklist, vc=True, delete_after=_WATCHING_RATED_VC_WAIT_TIME)
             return
+        # Staff may have unregistered a member during the network calls.
+        if set(cf_common.user_db.get_rated_vc_user_ids(vc_id)) != set(member_ids):
+            return
         rating_change_by_handle = {}
         RatingChange = namedtuple('RatingChange', 'handle oldRating newRating')
         for handle, member_id in zip(handles, member_ids):
             delta = ranklist.delta_by_handle.get(handle)
-            if delta is None:  # The user did not participate.
-                cf_common.user_db.remove_last_ratedvc_participation(member_id)
-                continue
             old_rating = cf_common.user_db.get_vc_rating(member_id)
             new_rating = old_rating + delta
             rating_change_by_handle[handle] = RatingChange(handle=handle, oldRating=old_rating, newRating=new_rating)
             cf_common.user_db.update_vc_rating(vc_id, member_id, new_rating)
         cf_common.user_db.finish_rated_vc(vc_id)
-        await channel.send(embed=self._make_vc_rating_changes_embed(channel.guild, vc.contest_id, rating_change_by_handle))
+        self.warned_vcs.discard(vc_id)
+        await channel.send(embed=await self._make_vc_rating_changes_embed(channel.guild, vc.contest_id, rating_change_by_handle))
         await self._show_ranklist(channel, vc.contest_id, handles, ranklist=ranklist, vc=True)
 
     @tasks.task_spec(name='WatchRatedVCs',
@@ -404,9 +425,12 @@ class Contests(commands.Cog):
         if ongoing_rated_vcs is None:
             return
         for rated_vc_id in ongoing_rated_vcs:
-            await self._watch_rated_vc(rated_vc_id)
+            try:
+                await self._watch_rated_vc(rated_vc_id)
+            except (commands.CommandError, discord.HTTPException) as error:
+                self.logger.warning("VC refresh failed (%s)", type(error).__name__)
 
-    @commands.command(brief='Unregister this user from an ongoing ratedvc', usage='@user')
+    @commands.hybrid_command(brief='Unregister this user from an ongoing ratedvc', usage='@user')
     @commands.has_any_role(constants.TLE_ADMIN, constants.TLE_MODERATOR)
     async def _unregistervc(self, ctx, user: discord.Member):
         """ Unregister this user from an ongoing ratedvc.
@@ -414,10 +438,14 @@ class Contests(commands.Cog):
         ongoing_vc_member_ids = _get_ongoing_vc_participants()
         if str(user.id) not in ongoing_vc_member_ids:
             raise ContestCogError(f'{user.mention} has no ongoing ratedvc!')
-        cf_common.user_db.remove_last_ratedvc_participation(user.id)
+        for vc_id in cf_common.user_db.get_ongoing_rated_vc_ids():
+            if str(user.id) in cf_common.user_db.get_rated_vc_user_ids(vc_id):
+                cf_common.user_db.remove_last_ratedvc_participation(user.id)
+                self.warned_vcs.discard(vc_id)
+                break
         await ctx.send(embed=discord_common.embed_success(f'Successfully unregistered {user.mention} from the ongoing vc.'))
 
-    @commands.command(brief='Set the rated vc channel to the current channel')
+    @commands.hybrid_command(brief='Set the rated vc channel to the current channel')
     @commands.has_role(constants.TLE_ADMIN)
     async def set_ratedvc_channel(self, ctx):
         """ Sets the rated vc channel to the current channel.
@@ -425,7 +453,7 @@ class Contests(commands.Cog):
         cf_common.user_db.set_rated_vc_channel(ctx.guild.id, ctx.channel.id)
         await ctx.send(embed=discord_common.embed_success('Rated VC channel saved successfully'))
 
-    @commands.command(brief='Get the rated vc channel')
+    @commands.hybrid_command(brief='Get the rated vc channel')
     async def get_ratedvc_channel(self, ctx):
         """ Gets the rated vc channel.
         """
@@ -437,7 +465,7 @@ class Contests(commands.Cog):
         embed.add_field(name='Channel', value=channel.mention)
         await ctx.send(embed=embed)
 
-    @commands.command(brief='Show vc ratings')
+    @commands.hybrid_command(brief='Show vc ratings')
     async def vcratings(self, ctx):
         users = [(await self.member_converter.convert(ctx, str(member_id)), handle, cf_common.user_db.get_vc_rating(member_id, default_if_not_exist=False))
                  for member_id, handle in cf_common.user_db.get_handles_for_guild(ctx.guild.id)]
@@ -466,11 +494,13 @@ class Contests(commands.Cog):
             raise ContestCogError('There are no active VCers.')
 
         pages = [make_page(chunk, k) for k, chunk in enumerate(paginator.chunkify(users, _PER_PAGE))]
-        paginator.paginate(self.bot, ctx.channel, pages, wait_time=5 * 60, set_pagenum_footers=True)
+        await paginator.paginate(self.bot, ctx, pages, wait_time=5 * 60, set_pagenum_footers=True)
 
-    @commands.command(brief='Plot vc rating for a list of at most 5 users', usage='@user1 @user2 ..')
-    async def vcrating(self, ctx, *members: discord.Member):
+    @commands.hybrid_command(brief='Plot vc rating for a list of at most 5 users', usage='@user1 @user2 ..')
+    @discord.app_commands.describe(others="Additional member IDs or mentions, separated by spaces")
+    async def vcrating(self, ctx, member: discord.Member = None, others: str = ""):
         """Plots VC rating for at most 5 users."""
+        members = await discord_common.member_list(ctx, member, others)
         members = members or (ctx.author, )
         if len(members) > 5:
             raise ContestCogError('Cannot plot more than 5 VCers at once.')
@@ -525,5 +555,5 @@ class Contests(commands.Cog):
         pass
 
 
-def setup(bot):
-    bot.add_cog(Contests(bot))
+async def setup(bot):
+    await bot.add_cog(Contests(bot))

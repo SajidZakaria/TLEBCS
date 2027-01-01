@@ -56,8 +56,9 @@ class UniqueConstraintFailed(UserDbError):
 
 def namedtuple_factory(cursor, row):
     """Returns sqlite rows as named tuples."""
-    fields = [col[0] for col in cursor.description if col[0].isidentifier()]
-    Row = namedtuple("Row", fields)
+    # Keep unnamed expressions (SELECT 1, COUNT(*)) and duplicate columns positional.
+    fields = [col[0] for col in cursor.description]
+    Row = namedtuple("Row", fields, rename=True)
     return Row(*row)
 
 
@@ -751,6 +752,15 @@ class UserDbConn:
                  'FROM auto_role_update '
                  'WHERE guild_id = ?')
         return self.conn.execute(query, (guild_id,)).fetchone() is not None
+
+    def reconcile_handles(self, guild_id, members):
+        # One transaction, only after exhausting and validating the full roster.
+        with self.conn:
+            self.conn.execute("UPDATE user_handle SET active = 0 WHERE guild_id = ?", (guild_id,))
+            return self.conn.executemany(
+                "UPDATE user_handle SET active = 1 WHERE guild_id = ? AND user_id = ?",
+                ((guild_id, user_id) for user_id in members)
+            ).rowcount
 
     def reset_status(self, id):
         inactive_query = '''

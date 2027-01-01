@@ -1,0 +1,48 @@
+name: bcs-staging
+
+services:
+  firestore:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators@sha256:a3c59aaecf004bc3f1d17fa32e2603480b443357886350aed6a7089ee9a6f836
+    command: [gcloud, emulators, firestore, start, --host-port=0.0.0.0:8080, --project=demo-bcs-staging, --quiet]
+    init: true
+    stop_signal: SIGINT
+    environment:
+      CLOUDSDK_CORE_DISABLE_USAGE_REPORTING: "true"
+      CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK: "true"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  checks:
+    build: .
+    image: bcs-staging:local
+    pull_policy: never
+    depends_on:
+      firestore:
+        condition: service_healthy
+    environment:
+      FIRESTORE_EMULATOR_HOST: firestore:8080
+      FONTCONFIG_FILE: /TLE/extra/fonts.conf
+      GUILD_ID: "123456789123456789"
+      MOD_CHANNEL_ID: "1"
+      BYTECOIN_CHANNEL_ID: "2"
+      BCS_PRIZES_CHANNEL_ID: "3"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./tests:/TLE/tests:ro
+      - ./staging:/TLE/staging:ro
+    tmpfs:
+      - /TLE/data:size=256m
+      - /TLE/logs:size=32m
+    entrypoint: ["bash", "-ec"]
+    command:
+      - |
+        .venv/bin/python -m staging.smoke
+        .venv/bin/python -m unittest discover -s tests
+
+networks:
+  default:
+    internal: true

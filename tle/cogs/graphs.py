@@ -218,7 +218,7 @@ class Graphs(commands.Cog):
         self.bot = bot
         self.converter = commands.MemberConverter()
 
-    @commands.group(brief='Graphs for analyzing Codeforces activity',
+    @commands.hybrid_group(brief='Graphs for analyzing Codeforces activity',
                     invoke_without_command=True)
     async def plot(self, ctx):
         """Plot various graphs. Wherever Codeforces handles are accepted it is possible to
@@ -227,13 +227,15 @@ class Graphs(commands.Cog):
         await ctx.send_help('plot')
 
     @plot.command(brief='Plot Codeforces rating graph', usage='[+zoom] [+number] [+peak] [handles...] [d>=[[dd]mm]yyyy] [d<[[dd]mm]yyyy]')
-    async def rating(self, ctx, *args: str):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def rating(self, ctx, args: str = ""):
         """Plots Codeforces rating graph for the handles provided."""
 
+        args = discord_common.split_options(args)
         (zoom, number, peak), args = cf_common.filter_flags(args, ['+zoom' , '+number', '+peak'])
         filt = cf_common.SubFilter()
         args = filt.parse(args)
-        handles = args or ('!' + str(ctx.author),)
+        handles = args or ('!' + str(ctx.author.id),)
         handles = await cf_common.resolve_handles(ctx, self.converter, handles)
         resp = [await cf.user.rating(handle=handle) for handle in handles]
         resp = [filt.filter_rating_changes(rating_changes) for rating_changes in resp]
@@ -288,16 +290,18 @@ class Graphs(commands.Cog):
 
     @plot.command(brief='Plot Codeforces extremes graph',
                   usage='[handles] [+solved] [+unsolved] [+nolegend]')
-    async def extreme(self, ctx, *args: str):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def extreme(self, ctx, args: str = ""):
         """Plots pairs of lowest rated unsolved problem and highest rated solved problem for every
         contest that was rated for the given user.
         """
+        args = discord_common.split_options(args)
         (solved, unsolved, nolegend), args = cf_common.filter_flags(args, ['+solved', '+unsolved', '+nolegend'])
         legend, = cf_common.negate_flags(nolegend)
         if not solved and not unsolved:
             solved = unsolved = True
 
-        handles = args or ('!' + str(ctx.author),)
+        handles = args or ('!' + str(ctx.author.id),)
         handle, = await cf_common.resolve_handles(ctx, self.converter, handles)
         ratingchanges = await cf.user.rating(handle=handle)
         if not ratingchanges:
@@ -327,12 +331,14 @@ class Graphs(commands.Cog):
 
     @plot.command(brief="Show histogram of solved problems' rating on CF",
                   usage='[handles] [+practice] [+contest] [+virtual] [+outof] [+team] [+tag..] [~tag..] [r>=rating] [r<=rating] [d>=[[dd]mm]yyyy] [d<[[dd]mm]yyyy] [c+marker..] [i+index..]')
-    async def solved(self, ctx, *args: str):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def solved(self, ctx, args: str = ""):
         """Shows a histogram of solved problems' rating on Codeforces for the handles provided.
-        e.g. ;plot solved meooow +contest +virtual +outof +dp"""
+        e.g. /plot solved meooow +contest +virtual +outof +dp"""
+        args = discord_common.split_options(args)
         filt = cf_common.SubFilter()
         args = filt.parse(args)
-        handles = args or ('!' + str(ctx.author),)
+        handles = args or ('!' + str(ctx.author.id),)
         handles = await cf_common.resolve_handles(ctx, self.converter, handles)
         resp = [await cf.user.status(handle=handle) for handle in handles]
         all_solved_subs = [filt.filter_subs(submissions) for submissions in resp]
@@ -379,8 +385,10 @@ class Graphs(commands.Cog):
 
     @plot.command(brief='Show histogram of solved problems on CF over time',
                   usage='[handles] [+practice] [+contest] [+virtual] [+outof] [+team] [+tag..] [~tag..] [r>=rating] [r<=rating] [d>=[[dd]mm]yyyy] [d<[[dd]mm]yyyy] [phase_days=] [c+marker..] [i+index..]')
-    async def hist(self, ctx, *args: str):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def hist(self, ctx, args: str = ""):
         """Shows the histogram of problems solved on Codeforces over time for the handles provided"""
+        args = discord_common.split_options(args)
         filt = cf_common.SubFilter()
         args = filt.parse(args)
         phase_days = 1
@@ -395,7 +403,7 @@ class Graphs(commands.Cog):
             raise GraphCogError('Invalid parameters')
         phase_time = dt.timedelta(days=phase_days)
 
-        handles = handles or ['!' + str(ctx.author)]
+        handles = handles or ['!' + str(ctx.author.id)]
         handles = await cf_common.resolve_handles(ctx, self.converter, handles)
         resp = [await cf.user.status(handle=handle) for handle in handles]
         all_solved_subs = [filt.filter_subs(submissions) for submissions in resp]
@@ -461,11 +469,13 @@ class Graphs(commands.Cog):
 
     @plot.command(brief='Plot count of solved CF problems over time',
                   usage='[handles] [+practice] [+contest] [+virtual] [+outof] [+team] [+tag..] [~tag..] [r>=rating] [r<=rating] [d>=[[dd]mm]yyyy] [d<[[dd]mm]yyyy] [c+marker..] [i+index..]')
-    async def curve(self, ctx, *args: str):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def curve(self, ctx, args: str = ""):
         """Plots the count of problems solved over time on Codeforces for the handles provided."""
+        args = discord_common.split_options(args)
         filt = cf_common.SubFilter()
         args = filt.parse(args)
-        handles = args or ('!' + str(ctx.author),)
+        handles = args or ('!' + str(ctx.author.id),)
         handles = await cf_common.resolve_handles(ctx, self.converter, handles)
         resp = [await cf.user.status(handle=handle) for handle in handles]
         all_solved_subs = [filt.filter_subs(submissions) for submissions in resp]
@@ -498,9 +508,11 @@ class Graphs(commands.Cog):
 
     @plot.command(brief='Show history of problems solved by rating',
                   aliases=['chilli'], usage='[handle] [+practice] [+contest] [+virtual] [+outof] [+team] [+tag..] [~tag..] [r>=rating] [r<=rating] [d>=[[dd]mm]yyyy] [d<[[dd]mm]yyyy] [b=10] [s=3] [c+marker..] [i+index..] [+nolegend]')
-    async def scatter(self, ctx, *args):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def scatter(self, ctx, args: str = ""):
         """Plot Codeforces rating overlaid on a scatter plot of problems solved.
         Also plots a running average of ratings of problems solved in practice."""
+        args = discord_common.split_options(args)
         (nolegend,), args = cf_common.filter_flags(args, ['+nolegend'])
         legend, = cf_common.negate_flags(nolegend)
         filt = cf_common.SubFilter()
@@ -519,7 +531,7 @@ class Graphs(commands.Cog):
         if bin_size < 1 or point_size < 1 or point_size > 100:
             raise GraphCogError('Invalid parameters')
 
-        handle = handle or '!' + str(ctx.author)
+        handle = handle or '!' + str(ctx.author.id)
         handle, = await cf_common.resolve_handles(ctx, self.converter, (handle,))
         rating_resp = [await cf.user.rating(handle=handle)]
         rating_resp = [filt.filter_rating_changes(rating_changes) for rating_changes in rating_resp]
@@ -622,13 +634,13 @@ class Graphs(commands.Cog):
     @plot.command(brief='Show server rating distribution')
     async def distrib(self, ctx):
         """Plots rating distribution of users in this server"""
-        def in_purgatory(userid):
-            member = ctx.guild.get_member(int(userid))
+        async def in_purgatory(userid):
+            member = await discord_common.lookup_member(ctx.guild, userid)
             return not member or 'Purgatory' in {role.name for role in member.roles}
 
         res = cf_common.user_db.get_cf_users_for_guild(ctx.guild.id)
         ratings = [cf_user.rating for user_id, cf_user in res
-                   if cf_user.rating is not None and not in_purgatory(user_id)]
+                   if cf_user.rating is not None and not await in_purgatory(user_id)]
         await self._rating_hist(ctx,
                                 ratings,
                                 'normal',
@@ -658,8 +670,10 @@ class Graphs(commands.Cog):
                                 title=title)
 
     @plot.command(brief='Show percentile distribution on codeforces', usage='[+zoom] [+nomarker] [handles...] [+exact]')
-    async def centile(self, ctx, *args: str):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def centile(self, ctx, args: str = ""):
         """Show percentile distribution of codeforces and mark given handles in the plot. If +zoom and handles are given, it zooms to the neighborhood of the handles."""
+        args = discord_common.split_options(args)
         (zoom, nomarker, exact), args = cf_common.filter_flags(args, ['+zoom', '+nomarker', '+exact'])
         # Prepare data
         intervals = [(rank.low, rank.high) for rank in cf.RATED_RANKS]
@@ -672,7 +686,7 @@ class Graphs(commands.Cog):
 
         users_to_mark = {}
         if not nomarker:
-            handles = args or ('!' + str(ctx.author),)
+            handles = args or ('!' + str(ctx.author.id),)
             handles = await cf_common.resolve_handles(ctx,
                                                       self.converter,
                                                       handles,
@@ -772,7 +786,9 @@ class Graphs(commands.Cog):
         await ctx.send(embed=embed, file=discord_file)
 
     @plot.command(brief='Plot histogram of gudgiting')
-    async def howgud(self, ctx, *members: discord.Member):
+    @discord.app_commands.describe(others="Additional member IDs or mentions, separated by spaces")
+    async def howgud(self, ctx, member: discord.Member = None, others: str = ""):
+        members = await discord_common.member_list(ctx, member, others)
         members = members or (ctx.author,)
         if len(members) > 5:
             raise GraphCogError('Please specify at most 5 gudgitters.')
@@ -797,12 +813,13 @@ class Graphs(commands.Cog):
         await ctx.send(embed=embed, file=discord_file)
 
     @plot.command(brief='Plot distribution of server members by country')
-    async def country(self, ctx, *countries):
+    async def country(self, ctx, countries: str = ""):
         """Plots distribution of server members by countries. When no countries are specified, plots
          a bar graph of all members by country. When one or more countries are specified, plots a
          swarmplot of members by country and rating. Only members with registered handles and
          countries set on Codeforces are considered.
          """
+        countries = discord_common.split_options(countries)
         max_countries = 8
         if len(countries) > max_countries:
             raise GraphCogError(f'At most {max_countries} countries may be specified.')
@@ -868,11 +885,13 @@ class Graphs(commands.Cog):
         await ctx.send(embed=embed, file=discord_file)
 
     @plot.command(brief='Show rating changes by rank', usage='contest_id [+server] [+zoom] [handles..]')
-    async def visualrank(self, ctx, contest_id: int, *args: str):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def visualrank(self, ctx, contest_id: int, args: str = ""):
         """Plot rating changes by rank. Add handles to specify a handle in the plot.
         if arguments contains `+server`, it will include just server members and not all codeforces users.
         Specify `+zoom` to zoom to the neighborhood of handles."""
 
+        args = discord_common.split_options(args)
         args = set(args)
         (in_server, zoom), handles = cf_common.filter_flags(args, ['+server', '+zoom'])
         handles = await cf_common.resolve_handles(ctx, self.converter, handles, mincnt=0, maxcnt=20)
@@ -959,9 +978,11 @@ class Graphs(commands.Cog):
 
     @plot.command(brief='Show speed of solving problems by rating',
                   usage='[handles...] [+contest] [+virtual] [+outof] [+scatter] [+median] [r>=rating] [r<=rating] [d>=[[dd]mm]yyyy] [d<[[dd]mm]yyyy] [s=3]')
-    async def speed(self, ctx, *args):
+    @discord.app_commands.describe(args="Space-separated handles and filters. See /help for this command.")
+    async def speed(self, ctx, args: str = ""):
         """Plot time spent on problems of particular rating during contest."""
 
+        args = discord_common.split_options(args)
         (add_scatter, use_median), args = cf_common.filter_flags(args, ['+scatter', '+median'])
         filt = cf_common.SubFilter()
         args = filt.parse(args)
@@ -975,7 +996,7 @@ class Graphs(commands.Cog):
             else:
                 handles.append(arg)
 
-        handles = handles or ['!' + str(ctx.author)]
+        handles = handles or ['!' + str(ctx.author.id)]
         handles = await cf_common.resolve_handles(ctx, self.converter, handles)
         resp = [await cf.user.status(handle=handle) for handle in handles]
         all_solved_subs = [filt.filter_subs(submissions) for submissions in resp]
@@ -1057,5 +1078,5 @@ class Graphs(commands.Cog):
         pass
 
 
-def setup(bot):
-    bot.add_cog(Graphs(bot))
+async def setup(bot):
+    await bot.add_cog(Graphs(bot))

@@ -37,13 +37,13 @@ def _query_api():
     headers = {'Content-Type': 'application/json; charset=utf-8'}
     
     try:
-        resp = requests.get(url, headers=headers)
+        resp = requests.get(url, headers=headers, timeout=15)
         if resp.status_code != 200:
             raise ClistApiError
         return resp.json()['objects']
     except Exception as e:
-        logger.error(f'Request to Clist API encountered error: {e!r}')
-        raise ClientError from e
+        logger.error('Clist request failed (%s)', type(e).__name__)
+        raise ClientError from None
 
 
 def cache(forced=False):

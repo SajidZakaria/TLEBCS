@@ -1,19 +1,11 @@
-from os import environ
-import traceback
+from types import SimpleNamespace
 
 import io
 import asyncio
-import contextlib
 import logging
 import math
 import html
-import cairo
-import os
-import time
-import gi
-gi.require_version('Pango', '1.0')
-gi.require_version('PangoCairo', '1.0')
-from gi.repository import Pango, PangoCairo
+from typing import Literal
 
 import discord
 import random
@@ -29,10 +21,6 @@ from tle.util import paginator
 from tle.util import table
 from tle.util import tasks
 from tle.util import db
-from tle import constants
-
-# BCS ADDONS
-from tle.util.db import league_db, vjudge_db
 
 from PIL import Image, ImageFont, ImageDraw
 
@@ -44,7 +32,6 @@ _TOP_DELTAS_COUNT = 10
 _MAX_RATING_CHANGES_PER_EMBED = 15
 _UPDATE_HANDLE_STATUS_INTERVAL = 6 * 60 * 60  # 6 hours
 
-MOD_CHANNEL_ID = int(environ.get('MOD_CHANNEL_ID'))
 
 class HandleCogError(commands.CommandError):
     pass
@@ -104,7 +91,7 @@ def get_gudgitters_image(rankings):
     WIDTH_NAME = 0.38*WIDTH
     LINE_HEIGHT = (HEIGHT - 2*BORDER_MARGIN)/(10 + HEADER_SPACING)
 
-    # Cairo+Pango setup
+    from tle.util.rendering import cairo, Pango, PangoCairo
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, WIDTH, HEIGHT)
     context = cairo.Context(surface)
     context.set_line_width(1)
@@ -197,7 +184,7 @@ def get_prettyhandles_image(rows, font):
     # trim name to fit in the column width
     def _trim(name):
         width = WIDTH_NAME - 10
-        while font.getsize(name)[0] > width:
+        while font.getlength(name) > width:
             name = name[:-4] + '...'  # "…" is printed as floating dots
         return name
 
@@ -261,30 +248,40 @@ class Handles(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.logger = logging.getLogger(self.__class__.__name__)
-        self.font = ImageFont.truetype(constants.NOTO_SANS_CJK_BOLD_FONT_PATH, size=26) # font for ;handle pretty
+        self.font = ImageFont.truetype(constants.NOTO_SANS_CJK_BOLD_FONT_PATH, size=26) # font for /handle pretty
         self.converter = commands.MemberConverter()
+        self.roster_version = 0
 
-    @commands.Cog.listener()
-    @discord_common.once
-    async def on_ready(self):
+    async def cog_load(self):
         cf_common.event_sys.add_listener(self._on_rating_changes)
-        self._set_ex_users_inactive_task.start()
+
+    async def cog_unload(self):
+        cf_common.event_sys.remove_listener(self._on_rating_changes)
+        await self._set_ex_users_inactive_task.stop()
 
     @commands.Cog.listener()
-    async def on_member_remove(self, member):
-        cf_common.user_db.set_inactive([(member.guild.id, member.id)])
+    async def on_ready(self):
+        if not self._set_ex_users_inactive_task.running:
+            self._set_ex_users_inactive_task.start()
 
-    @commands.command(brief='update status, mark guild members as active')
+    @commands.Cog.listener()
+    async def on_raw_member_remove(self, payload):
+        if payload.guild_id != self.bot.target.id:
+            return
+        self.roster_version += 1
+        cf_common.user_db.set_inactive([(payload.guild_id, payload.user.id)])
+
+    @commands.hybrid_command(brief='update status, mark guild members as active')
     @commands.has_role(constants.TLE_ADMIN)
     async def _updatestatus(self, ctx):
-        gid = ctx.guild.id
-        active_ids = [m.id for m in ctx.guild.members]
-        cf_common.user_db.reset_status(gid)
-        rc = sum(cf_common.user_db.update_status(gid, chunk) for chunk in paginator.chunkify(active_ids, 100))
+        rc = await self.reconcile(ctx.guild)
         await ctx.send(f'{rc} members active with handle')
 
     @commands.Cog.listener()
     async def on_member_join(self, member):
+        if member.guild.id != self.bot.target.id:
+            return
+        self.roster_version += 1
         rc = cf_common.user_db.update_status(member.guild.id, [member.id])
         if rc == 1:
             handle = cf_common.user_db.get_handle(member.id, member.guild.id)
@@ -293,58 +290,48 @@ class Handles(commands.Cog):
     @tasks.task_spec(name='SetExUsersInactive',
                      waiter=tasks.Waiter.fixed_delay(_UPDATE_HANDLE_STATUS_INTERVAL))
     async def _set_ex_users_inactive_task(self, _):
-        # To set users inactive in case the bot was dead when they left.
-        to_set_inactive = []
-        for guild in self.bot.guilds:
-            user_id_handle_pairs = cf_common.user_db.get_handles_for_guild(guild.id)
-            to_set_inactive += [(guild.id, user_id) for user_id, _ in user_id_handle_pairs
-                                if guild.get_member(user_id) is None]
-        cf_common.user_db.set_inactive(to_set_inactive)
+        await self.reconcile(self.bot.get_guild(self.bot.target.id))
+
+    async def reconcile(self, guild):
+        version = self.roster_version
+        members = await discord_common.roster(guild)
+        if version != self.roster_version:
+            raise HandleCogError("Membership changed during reconciliation. Try again.")
+        return cf_common.user_db.reconcile_handles(guild.id, members)
 
     @events.listener_spec(name='RatingChangesListener',
                           event_cls=events.RatingChangesUpdate,
                           with_lock=True)
     async def _on_rating_changes(self, event):
+        await self.bot.wait_until_ready()
         contest, changes = event.contest, event.rating_changes
         change_by_handle = {change.handle: change for change in changes}
 
-        async def update_for_guild(guild):
-            if cf_common.user_db.has_auto_role_update_enabled(guild.id):
-                with contextlib.suppress(HandleCogError):
-                    await self._update_ranks_all(guild)
-            channel_id = cf_common.user_db.get_rankup_channel(guild.id)
-            channel = guild.get_channel(channel_id)
-            
+        guild = self.bot.get_guild(self.bot.target.id)
+        if not guild:
+            return
+        if cf_common.user_db.has_auto_role_update_enabled(guild.id):
             try:
-                if channel is not None:
-                    with contextlib.suppress(HandleCogError):
-                        embeds = self._make_rankup_embeds(guild, contest, change_by_handle)
-                        for embed in embeds:
-                            await channel.send(embed=embed)
+                await self._update_ranks_all(guild)
+            except (commands.CommandError, discord.HTTPException) as exc:
+                self.logger.warning("Automatic rank update failed (%s)", type(exc).__name__)
+        channel = guild.get_channel(cf_common.user_db.get_rankup_channel(guild.id))
+        if not channel:
+            return
+        try:
+            embeds = await self._make_rankup_embeds(guild, contest, change_by_handle)
+        except HandleCogError:
+            return
+        ctx = SimpleNamespace(channel=channel, guild=guild, send=channel.send, author=self.bot.user)
+        try:
+            for embed in embeds:
+                await channel.send(embed=embed)
+            await self.bot.get_command("ranklist")(ctx, contest.id)
+        finally:
+            # Prize processing must survive a chart, pagination or channel error.
+            await self.bot.get_cog("BCS").record_contest(ctx, contest.id, contest.name, prizes=True)
 
-                        class EmptyContext:
-                            pass
-                        ctx = EmptyContext()
-                        ctx.channel = channel
-                        ctx.guild = channel.guild
-
-                        cmd = self.bot.get_command('ranklist')
-                        await cmd.__call__(ctx, contest.id)
-
-                        ctx = EmptyContext()
-                        ctx.channel = channel
-                        ctx.guild = channel.guild
-
-                        cmd2 = self.bot.get_command('bcs contest_update')
-                        await cmd2.__call__(ctx, contest.id, contest_name=contest.name)
-            except Exception as e:
-                await self.bot.sos(self.bot, e)
-
-        await asyncio.gather(*(update_for_guild(guild) for guild in self.bot.guilds),
-                             return_exceptions=True)
-        self.logger.info(f'All guilds updated for contest {contest.id}.')
-
-    @commands.group(brief='Commands that have to do with handles', invoke_without_command=True)
+    @commands.hybrid_group(brief='Commands that have to do with handles', invoke_without_command=True)
     async def handle(self, ctx):
         """Change or collect information about specific handles on Codeforces"""
         await ctx.send_help(ctx.command)
@@ -361,10 +348,10 @@ class Handles(commands.Cog):
             if role_to_assign.name not in ['Newbie', 'Pupil', 'Specialist', 'Expert']:
                 role_names_to_remove.add('Purgatory')
         to_remove = [role for role in member.roles if role.name in role_names_to_remove]
-        if to_remove:
-            await member.remove_roles(*to_remove, reason=reason)
         if role_to_assign is not None and role_to_assign not in member.roles:
             await member.add_roles(role_to_assign, reason=reason)
+        if to_remove:
+            await member.remove_roles(*to_remove, reason=reason)
 
     @handle.command(brief='Set Codeforces handle of a user', aliases=["link"])
     @commands.has_any_role(constants.TLE_ADMIN, constants.TLE_MODERATOR)
@@ -444,7 +431,7 @@ class Handles(commands.Cog):
         if not user_id:
             raise HandleCogError(f'Discord username for `{handle}` not found in database')
         user = cf_common.user_db.fetch_cf_user(handle)
-        member = ctx.guild.get_member(user_id)
+        member = await discord_common.lookup_member(ctx.guild, user_id)
         if member is None:
             raise HandleCogError(f'{user_id} not found in the guild')
         embed = _make_profile_embed(member, user, mode='get')
@@ -459,10 +446,10 @@ class Handles(commands.Cog):
         if user_id is None:
             raise HandleCogError(f'{handle} not found in database')
 
+        member = await discord_common.lookup_member(ctx.guild, user_id)
+        if member:
+            await self.update_member_rank_role(member, role_to_assign=None, reason='Handle unlinked')
         cf_common.user_db.remove_handle(handle, ctx.guild.id)
-        member = ctx.guild.get_member(user_id)
-        await self.update_member_rank_role(member, role_to_assign=None,
-                                           reason='Handle unlinked')
         embed = discord_common.embed_success(f'Removed {handle} from database')
         await ctx.send(embed=embed)
 
@@ -484,9 +471,10 @@ class Handles(commands.Cog):
         handles = []
         rev_lookup = {}
         for user_id, handle in user_id_and_handles:
-            member = ctx.guild.get_member(user_id)
-            handles.append(handle)
-            rev_lookup[handle] = member
+            member = await discord_common.lookup_member(ctx.guild, user_id)
+            if member:
+                handles.append(handle)
+                rev_lookup[handle] = member
         await self._unmagic_handles(ctx, handles, rev_lookup)
 
     async def _unmagic_handles(self, ctx, handles, rev_lookup):
@@ -518,7 +506,7 @@ class Handles(commands.Cog):
             lines += failed
         return discord_common.embed_success('\n'.join(lines))
 
-    @commands.command(brief="Show gudgitters", aliases=["gitgudders"])
+    @commands.hybrid_command(brief="Show gudgitters", aliases=["gitgudders"])
     async def gudgitters(self, ctx):
         """Show the list of users of gitgud with their scores."""
         res = cf_common.user_db.get_gudgitters()
@@ -527,7 +515,7 @@ class Handles(commands.Cog):
         rankings = []
         index = 0
         for user_id, score in res:
-            member = ctx.guild.get_member(int(user_id))
+            member = await discord_common.lookup_member(ctx.guild, user_id)
             if member is None:
                 continue
             if score > 0:
@@ -543,20 +531,21 @@ class Handles(commands.Cog):
                 break
 
         if not rankings:
-            raise HandleCogError('No one has completed a gitgud challenge, send ;gitgud to request and ;gotgud to mark it as complete')
+            raise HandleCogError('No one has completed a gitgud challenge, send /gitgud to request and /gotgud to mark it as complete')
         discord_file = get_gudgitters_image(rankings)
         await ctx.send(file=discord_file)
 
     @handle.command(brief="Show all handles")
-    async def list(self, ctx, *countries):
+    async def list(self, ctx, countries: str = ""):
         """Shows members of the server who have registered their handles and
         their Codeforces ratings. You can additionally specify a list of countries
         if you wish to display only members from those countries. Country data is
-        sourced from codeforces profiles. e.g. ;handle list Croatia Slovenia
+        sourced from codeforces profiles. e.g. /handle list Croatia Slovenia
         """
+        countries = discord_common.split_options(countries)
         countries = [country.title() for country in countries]
         res = cf_common.user_db.get_cf_users_for_guild(ctx.guild.id)
-        users = [(ctx.guild.get_member(user_id), cf_user.handle, cf_user.rating)
+        users = [(await discord_common.lookup_member(ctx.guild, user_id), cf_user.handle, cf_user.rating)
                  for user_id, cf_user in res if not countries or cf_user.country in countries]
         users = [(member, handle, rating) for member, handle, rating in users if member is not None]
         if not users:
@@ -567,7 +556,7 @@ class Handles(commands.Cog):
         if countries:
             title += ' from ' + ', '.join(f'`{country}`' for country in countries)
         pages = _make_pages(users, title)
-        paginator.paginate(self.bot, ctx.channel, pages, wait_time=_PAGINATE_WAIT_TIME,
+        await paginator.paginate(self.bot, ctx, pages, wait_time=_PAGINATE_WAIT_TIME,
                            set_pagenum_footers=True)
 
     @handle.command(brief="Show handles, but prettier")
@@ -581,7 +570,7 @@ class Handles(commands.Cog):
         rows = []
         author_idx = None
         for user_id, cf_user in user_id_cf_user_pairs:
-            member = ctx.guild.get_member(user_id)
+            member = await discord_common.lookup_member(ctx.guild, user_id)
             if member is None:
                 continue
             idx = len(rows)
@@ -625,12 +614,15 @@ class Handles(commands.Cog):
         await self._update_ranks(guild, res)
 
     async def _update_ranks(self, guild, res):
-        member_handles = [(guild.get_member(user_id), handle) for user_id, handle in res]
+        member_handles = [(await discord_common.lookup_member(guild, user_id), handle) for user_id, handle in res]
         member_handles = [(member, handle) for member, handle in member_handles if member is not None]
         if not member_handles:
             raise HandleCogError('Handles not set for any user')
         members, handles = zip(*member_handles)
         users = await cf.user.info(handles=handles)
+        if len(users) != len(handles) or any(u.handle.casefold() != h.casefold()
+                                                for u, h in zip(users, handles)):
+            raise HandleCogError("Incomplete Codeforces response. No rank roles changed.")
         for user in users:
             cf_common.user_db.cache_cf_user(user)
 
@@ -648,12 +640,12 @@ class Handles(commands.Cog):
                                                reason='Codeforces rank update')
 
     @staticmethod
-    def _make_rankup_embeds(guild, contest, change_by_handle):
+    async def _make_rankup_embeds(guild, contest, change_by_handle):
         """Make an embed containing a list of rank changes and top rating increases for the members
         of this guild.
         """
         user_id_handle_pairs = cf_common.user_db.get_handles_for_guild(guild.id)
-        member_handle_pairs = [(guild.get_member(user_id), handle)
+        member_handle_pairs = [(await discord_common.lookup_member(guild, user_id), handle)
                                for user_id, handle in user_id_handle_pairs]
         def ispurg(member):
             # TODO: temporary code, todo properly later
@@ -723,7 +715,7 @@ class Handles(commands.Cog):
 
         return embeds
 
-    @commands.group(brief='Commands for role updates',
+    @commands.hybrid_group(brief='Commands for role updates',
                     invoke_without_command=True)
     async def roleupdate(self, ctx):
         """Group for commands involving role updates."""
@@ -739,7 +731,7 @@ class Handles(commands.Cog):
     @roleupdate.command(brief='Enable or disable auto role updates',
                         usage='on|off')
     @commands.has_any_role(constants.TLE_ADMIN, constants.TLE_MODERATOR)
-    async def auto(self, ctx, arg):
+    async def auto(self, ctx, arg: Literal["on", "off"]):
         """Auto role update refers to automatic updating of rank roles when rating
         changes are released on Codeforces. 'on'/'off' disables or enables auto role
         updates.
@@ -755,12 +747,12 @@ class Handles(commands.Cog):
                 raise HandleCogError('Auto role update is already disabled.')
             await ctx.send(embed=discord_common.embed_success('Auto role updates disabled.'))
         else:
-            raise ValueError(f"arg must be 'on' or 'off', got '{arg}' instead.")
+            raise commands.BadArgument(f"arg must be 'on' or 'off', got '{arg}' instead.")
 
     @roleupdate.command(brief='Publish a rank update for the given contest',
                         usage='here|off|contest_id')
     @commands.has_any_role(constants.TLE_ADMIN, constants.TLE_MODERATOR)
-    async def publish(self, ctx, arg):
+    async def publish(self, ctx, arg: str):
         """This is a feature to publish a summary of rank changes and top rating
         increases in a particular contest for members of this server. 'here' will
         automatically publish the summary to this channel whenever rating changes on
@@ -780,7 +772,7 @@ class Handles(commands.Cog):
             try:
                 contest_id = int(arg)
             except ValueError:
-                raise ValueError(f"arg must be 'here', 'off' or a contest ID, got '{arg}' instead.")
+                raise commands.BadArgument(f"arg must be 'here', 'off' or a contest ID, got '{arg}' instead.")
             await self._publish_now(ctx, contest_id)
 
     async def _publish_now(self, ctx, contest_id):
@@ -799,9 +791,9 @@ class Handles(commands.Cog):
                                  f'{contest.name}`.')
 
         change_by_handle = {change.handle: change for change in changes}
-        rankup_embeds = self._make_rankup_embeds(ctx.guild, contest, change_by_handle)
+        rankup_embeds = await self._make_rankup_embeds(ctx.guild, contest, change_by_handle)
         for rankup_embed in rankup_embeds:
-            await ctx.channel.send(embed=rankup_embed)
+            await ctx.send(embed=rankup_embed)
 
     async def _generic_remind(self, ctx, action, role_name, what):
         roles = [role for role in ctx.guild.roles if role.name == role_name]
@@ -823,10 +815,10 @@ class Handles(commands.Cog):
         else:
             raise HandleCogError(f'Invalid action {action}')
 
-    @commands.command(brief='Grants or removes the specified pingable role',
+    @commands.hybrid_command(brief='Grants or removes the specified pingable role',
                       usage='[give/remove] [vc/duel]')
-    async def role(self, ctx, action: str, which: str):
-        """e.g. ;role remove duel"""
+    async def role(self, ctx, action: Literal["give", "remove"], which: Literal["vc", "duel"]):
+        """e.g. /role remove duel"""
         if which == 'vc':
             await self._generic_remind(ctx, action, 'Virtual Contestant', 'vc')
         elif which == 'duel':
@@ -845,7 +837,7 @@ class Handles(commands.Cog):
         This is useful for updating ratings for users who were identified months ago and haven't
         participated in recent contests.
         
-        Usage: ;handle ;handle refresh"""
+        Usage: /handle /handle refresh"""
         try:
             await ctx.send('Refreshing ratings from Codeforces... This may take a while.')
         except Exception as e:
@@ -913,17 +905,6 @@ class Handles(commands.Cog):
         embed = discord_common.embed_success(result_msg)
         await ctx.send(embed=embed)
 
-    # BCS EXTENSION
-    async def single_user_update(self, member: discord.Member):
-        role = [role for role in member.roles if role.id in constants.ALLOWED_ROLES]
-        if len(role) == 0:
-            return
 
-        cf_handle = cf_common.user_db.get_handle(member.id, constants.GUILD_ID)
-        vjudge_handle = await vjudge_db.get_vjudge_handle_from_id(member.id)
-
-        await league_db.add_contestant(member.id, str(member), cf_handle, vjudge_handle, role[0].name)
-
-
-def setup(bot):
-    bot.add_cog(Handles(bot))
+async def setup(bot):
+    await bot.add_cog(Handles(bot))
